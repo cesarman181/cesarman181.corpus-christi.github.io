@@ -1,0 +1,2121 @@
+<html lang="es"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures (htmlToImage undefined) and toPng errors
+            // so the parent always gets a response instead of hanging forever.
+            try {
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              window.parent.postMessage({
+                type: 'screenshotData',
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<title>Corpus Christi — Justicia, Paz y Gozo · 2° Secundaria</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: 'Georgia', serif; background: #fdf8f0; color: #333; padding: 20px; }
+.app { max-width: 1400px; margin: 0 auto; background: white; border-radius: 24px; box-shadow: 0 4px 20px rgba(0,0,0,0.1); overflow: hidden; }
+header { background: #2d5a27; color: white; padding: 12px 24px; display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 8px; }
+.btn { padding: 8px 16px; border: none; border-radius: 30px; cursor: pointer; font-weight: bold; font-family: inherit; transition: 0.2s; }
+.btn:hover { opacity: 0.85; transform: scale(1.03); }
+.btn-blanco { background: white; color: #2d5a27; }
+.btn-arena { background: #c9a96e; color: white; }
+.btn-dorado { background: #d4af37; color: #2c2b1f; }
+.btn-verde { background: #7ab648; color: white; }
+.btn-gris { background: #666; color: white; }
+.btn-azul { background: #3a7bd5; color: white; }
+.btn-rojo { background: #c0392b; color: white; }
+.btn-pequeno { padding: 4px 10px; font-size: 0.72rem; margin: 0 2px; }
+.meta-sesion { background: #e8f0e5; padding: 8px 24px; display: flex; flex-wrap: wrap; gap: 16px; font-size: 0.8rem; align-items: center; }
+.meta-sesion input { background: white; border: 1px solid #c9a96e; border-radius: 20px; padding: 4px 12px; font-family: inherit; }
+.timer-bar { background: #2d5a27; color: white; padding: 10px 24px; display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 10px; }
+#timer-display { font-size: 2rem; font-weight: bold; font-family: monospace; min-width: 100px; }
+#timer-display.rojo { color: #ff6b6b; }
+.etapas-nav { display: flex; gap: 6px; flex-wrap: wrap; }
+.etapa-nav-btn { background: rgba(255,255,255,0.2); border: none; color: white; padding: 5px 14px; border-radius: 20px; cursor: pointer; font-family: inherit; font-size: 0.82rem; transition: 0.15s; }
+.etapa-nav-btn:hover { background: rgba(255,255,255,0.35); }
+.etapa-nav-btn.activo { background: #c9a96e; color: #2c2b1f; font-weight: bold; }
+.main-layout { display: flex; }
+.sidebar { width: 250px; background: #f0e6d3; padding: 16px; border-right: 2px solid #e0d5b0; flex-shrink: 0; height: calc(100vh - 220px); overflow-y: auto; position: sticky; top: 0; }
+.sidebar h3 { margin-bottom: 12px; color: #2d5a27; font-size: 0.9rem; }
+.idevice-lista { display: flex; flex-direction: column; gap: 6px; }
+.idevice-item { background: white; border: 1px solid #c9a96e; border-radius: 40px; padding: 7px 14px; cursor: pointer; transition: 0.15s; font-size: 0.82rem; display: flex; align-items: center; gap: 8px; }
+.idevice-item:hover { background: #e0d5b0; transform: scale(1.02); }
+.canvas { flex: 1; padding: 20px; background: #f9f9ef; overflow-y: auto; height: calc(100vh - 220px); }
+.etapa-contenedor { margin-bottom: 30px; border-radius: 20px; background: white; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+.etapa-header { background: #c9a96e; color: white; padding: 10px 18px; display: flex; justify-content: space-between; align-items: center; }
+.etapa-header h3 { font-size: 1rem; }
+.etapa-cards { padding: 16px; display: flex; flex-direction: column; gap: 20px; }
+.idevice-card { background: white; border-radius: 18px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); border: 1px solid #e0d5b0; overflow: hidden; }
+.idevice-card-header { background: #f0e6d3; padding: 8px 14px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #e0d5b0; flex-wrap: wrap; gap: 8px; }
+.idevice-card-header-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.idevice-card-header-actions { display: flex; gap: 4px; }
+.idevice-card-body { padding: 16px; }
+.texto-consigna { font-size: 0.95rem; margin-bottom: 12px; line-height: 1.6; }
+.campo-respuesta { width: 100%; padding: 10px 14px; border: 2px solid #e0d5b0; border-radius: 12px; font-family: inherit; resize: vertical; min-height: 80px; margin-top: 8px; font-size: 0.9rem; transition: border-color 0.2s; }
+.campo-respuesta:focus { outline: none; border-color: #7ab648; }
+.profesor-only { background: #fffbea; border: 1px dashed #f0c040; border-radius: 12px; padding: 14px; margin-top: 14px; }
+body.modo-estudiante .profesor-only { display: none !important; }
+body.modo-estudiante .sidebar { display: none; }
+body.modo-estudiante .idevice-card-header-actions { display: none; }
+body.modo-estudiante .toolbar-editor { display: none !important; }
+.retro-box { background: #e8f0f5; border-left: 4px solid #3a7bd5; padding: 12px 14px; border-radius: 8px; margin-top: 12px; display: none; }
+.retro-box.visible { display: block; }
+.retro-nivel-badge { display: inline-block; padding: 3px 12px; border-radius: 40px; font-size: 0.72rem; font-weight: bold; margin-bottom: 8px; }
+.retro-nivel-1 { background: #ffe6e6; color: #a33; }
+.retro-nivel-2 { background: #fff0cc; color: #8a5c00; }
+.retro-nivel-3 { background: #d9f0e6; color: #1a5c1a; }
+.config-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+.config-row label { display: inline-flex; align-items: center; gap: 4px; font-size: 0.82rem; }
+.toolbar-editor { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px; padding: 6px; background: #f5f0e0; border-radius: 14px; }
+.toolbar-editor button, .toolbar-editor select { background: white; border: 1px solid #c9a96e; border-radius: 8px; padding: 4px 9px; cursor: pointer; font-size: 0.78rem; font-family: inherit; }
+.toolbar-editor button:hover { background: #e0d5b0; }
+.procesador-contenido { border: 2px solid #c9a96e; border-radius: 14px; padding: 14px; min-height: 120px; background: white; overflow: auto; line-height: 1.6; }
+.procesador-contenido table, .procesador-contenido td, .procesador-contenido th { border: 1px solid #aaa; border-collapse: collapse; padding: 6px 8px; }
+.procesador-contenido th { background: #e8f0e5; }
+.tipo-badge { background: #d4af37; color: #2c2b1f; border-radius: 20px; padding: 2px 10px; font-size: 0.65rem; font-weight: bold; }
+.metacog-box { background: #f0f8ff; border: 1.5px dashed #3a7bd5; border-radius: 12px; padding: 14px; margin-top: 14px; display: none; }
+.metacog-box.visible { display: block; }
+.metacog-box label { font-size: 0.88rem; font-weight: bold; color: #3a7bd5; display: block; margin-bottom: 6px; }
+.metacog-box textarea { width: 100%; border: 1px solid #b0c8e8; border-radius: 8px; padding: 8px; font-family: inherit; font-size: 0.88rem; resize: vertical; min-height: 60px; }
+.metacog-hint { font-size: 0.75rem; color: #666; margin-top: 4px; font-style: italic; }
+.coop-tip { background: #eef8e8; border-left: 4px solid #7ab648; border-radius: 8px; padding: 10px 14px; margin-top: 10px; font-size: 0.82rem; color: #2d5a27; }
+.coop-tip strong { display: block; margin-bottom: 3px; }
+.upload-area { border: 2px dashed #c9a96e; border-radius: 14px; padding: 20px; text-align: center; cursor: pointer; background: #fdf8f0; margin-bottom: 8px; transition: 0.2s; }
+.upload-area:hover { background: #f0e6d3; }
+.file-input { display: none; }
+.url-input { display: flex; gap: 8px; margin-bottom: 8px; }
+.url-input input { flex: 1; padding: 8px; border: 1px solid #c9a96e; border-radius: 10px; font-family: inherit; }
+.url-input button { padding: 8px 14px; background: #7ab648; color: white; border: none; border-radius: 10px; cursor: pointer; font-family: inherit; }
+.video-container { border-radius: 12px; overflow: hidden; }
+.ejemplo-respuesta-demo { border: 2px solid #7ab648; border-radius: 14px; margin-top: 16px; overflow: hidden; }
+.ejemplo-respuesta-demo-header { background: #7ab648; color: white; padding: 8px 14px; font-size: 0.82rem; font-weight: bold; display: flex; justify-content: space-between; align-items: center; cursor: pointer; }
+.ejemplo-respuesta-demo-body { padding: 14px; display: none; }
+.ejemplo-respuesta-demo-body.abierto { display: block; }
+.nivel-ejemplo { background: white; border-radius: 10px; padding: 12px; margin-bottom: 10px; border-left: 4px solid #ccc; }
+.nivel-ejemplo.n1 { border-color: #e74c3c; }
+.nivel-ejemplo.n2 { border-color: #f39c12; }
+.nivel-ejemplo.n3 { border-color: #27ae60; }
+.nivel-ejemplo h5 { font-size: 0.82rem; margin-bottom: 6px; }
+.nivel-ejemplo p { font-size: 0.88rem; color: #444; line-height: 1.5; font-style: italic; }
+.propósito-card { background: linear-gradient(135deg, #e8f5e8, #fff9e6); border-radius: 14px; padding: 16px; border: 1.5px solid #7ab648; }
+.propósito-card .prop-row { display: flex; gap: 8px; padding: 5px 0; border-bottom: 1px solid #e0d5b0; font-size: 0.9rem; }
+.propósito-card .prop-row:last-child { border-bottom: none; }
+.propósito-card .prop-label { font-weight: bold; color: #2d5a27; min-width: 160px; }
+blockquote { background: #f0e6d3; border-left: 4px solid #c9a96e; border-radius: 0 10px 10px 0; padding: 12px 16px; margin: 10px 0; font-style: italic; }
+.tabs-container { display: flex; gap: 6px; margin-bottom: 12px; }
+.tab-btn { padding: 6px 14px; border: 2px solid #c9a96e; border-radius: 20px; background: white; cursor: pointer; font-size: 0.82rem; font-family: inherit; transition: 0.15s; }
+.tab-btn.activo { background: #c9a96e; color: white; font-weight: bold; }
+.info-expertos { background: #f0f8ff; border: 1px solid #3a7bd5; border-radius: 14px; padding: 16px; margin-top: 8px; }
+.info-expertos h4 { color: #3a7bd5; margin-bottom: 10px; font-size: 0.9rem; }
+.experto-row { display: flex; gap: 10px; margin-bottom: 8px; font-size: 0.85rem; }
+.experto-nombre { font-weight: bold; color: #2d5a27; min-width: 140px; }
+.rubrica-final table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+.rubrica-final th { background: #2d5a27; color: white; padding: 8px; text-align: left; }
+.rubrica-final td { padding: 7px 10px; border: 1px solid #ddd; }
+.rubrica-final tr:nth-child(even) { background: #f5f5f5; }
+.ad-badge { background: #d4af37; color: #2c2b1f; }
+.a-badge { background: #7ab648; color: white; }
+.b-badge { background: #3a7bd5; color: white; }
+.c-badge { background: #e74c3c; color: white; }
+.nivel-badge-small { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 0.7rem; font-weight: bold; }
+</style>
+</head>
+<body class="modo-profesor" id="artifacts-component-root-html">
+<div class="app">
+
+<!-- HEADER -->
+<header>
+  <div><strong>🍞 Corpus Christi</strong> — Justicia, Paz y Gozo en el Espíritu</div>
+  <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+    <span id="modo-badge" style="background:#8b5e3c; padding:4px 14px; border-radius:30px; font-size:0.82rem;">✏️ Modo Profesor</span>
+    <button class="btn btn-blanco" onclick="toggleModo()">🔄 Cambiar modo</button>
+    <button class="btn btn-arena" onclick="mostrarExpertos()">📊 Expertos</button>
+    <button class="btn btn-dorado" onclick="descargarHTML()">⬇️ Descargar HTML</button>
+    <button class="btn btn-verde" onclick="guardarTodo()">💾 Guardar</button>
+    <button class="btn btn-rojo btn-pequeno" onclick="limpiarRespuestas()">🧹 Limpiar respuestas</button>
+  </div>
+</header>
+
+<!-- META SESIÓN -->
+<div class="meta-sesion">
+  <div><label>📌 Título:</label> <input type="text" id="meta-titulo" value="Corpus Christi: Justicia, Paz y Gozo" style="width:260px;"></div>
+  <div><label>🎓 Grado:</label> <input type="text" id="meta-grado" value="2° Secundaria" style="width:130px;"></div>
+  <div><label>📅 Fecha:</label> <input type="date" id="meta-fecha"></div>
+  <div><label>👨‍🏫 Profesor:</label> <input type="text" id="meta-profesor" value="Mario César Manrique Hidalgo" style="width:220px;"></div>
+</div>
+
+<!-- TIMER BAR -->
+<div class="timer-bar">
+  <div style="display:flex; align-items:center; gap:8px;">
+    <span id="timer-display">90:00</span>
+    <button class="btn btn-gris" onclick="timerIniciar()">▶ Iniciar</button>
+    <button class="btn btn-gris" onclick="timerPausar()">⏸ Pausa</button>
+    <button class="btn btn-gris" onclick="timerReiniciar()">↺ Reiniciar</button>
+    <button class="btn btn-gris" onclick="timerAgregar()">+5 min</button>
+  </div>
+  <div class="etapas-nav" id="etapas-nav"><button class="etapa-nav-btn" data-idx="0" onclick="scrollEtapa(0)">👁️ VER</button><button class="etapa-nav-btn" data-idx="1" onclick="scrollEtapa(1)">⚖️ JUZGAR</button><button class="etapa-nav-btn" data-idx="2" onclick="scrollEtapa(2)">💡 ILUMINAR</button><button class="etapa-nav-btn" data-idx="3" onclick="scrollEtapa(3)">🚀 ACTUAR</button><button class="etapa-nav-btn" data-idx="4" onclick="scrollEtapa(4)">🔍 REVISAR</button><button class="etapa-nav-btn" data-idx="5" onclick="scrollEtapa(5)">🎉 CELEBRAR</button></div>
+</div>
+
+<!-- PANEL EXPERTOS (oculto por defecto) -->
+<div id="panel-expertos" style="display:none; background:#f0f8ff; border-bottom:2px solid #3a7bd5; padding:16px 24px;">
+  <h3 style="color:#3a7bd5; margin-bottom:12px;">📊 Fundamentos pedagógicos y teológicos de esta sesión</h3>
+  <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; flex-wrap:wrap;">
+    <div class="info-expertos">
+      <h4>🎓 Pedagogía del Aprendizaje</h4>
+      <div class="experto-row"><span class="experto-nombre">Hattie (2012)</span><span>Retroalimentación visible: el mayor efecto (d=0.73). Cada iDevice muestra el nivel al instante para que el alumno sepa dónde está y adónde va.</span></div>
+      <div class="experto-row"><span class="experto-nombre">Perkins (1992)</span><span>Comprensión como desempeño: los estudiantes no "tienen" el Corpus, lo "hacen" al diseñar la alfombra y escribir el compromiso.</span></div>
+      <div class="experto-row"><span class="experto-nombre">Anijovich (2014)</span><span>Retroalimentación formativa por niveles N1/N2/N3: descriptiva, específica, orientada a la mejora, nunca calificadora.</span></div>
+      <div class="experto-row"><span class="experto-nombre">Johnson &amp; Johnson</span><span>Roles cooperativos asignados → interdependencia positiva → responsabilidad individual medible.</span></div>
+      <div class="experto-row"><span class="experto-nombre">Marzano (2001)</span><span>Representaciones no lingüísticas (alfombra-símbolo) refuerzan la comprensión conceptual de la eucaristía y los valores.</span></div>
+    </div>
+    <div class="info-expertos">
+      <h4>✝️ Teología &amp; Currículo</h4>
+      <div class="experto-row"><span class="experto-nombre">MINEDU/CNEB (2016)</span><span>Competencia: "Asume la experiencia del encuentro personal y comunitario con Dios." Desempeño visible, evaluable con rúbrica.</span></div>
+      <div class="experto-row"><span class="experto-nombre">ONDEC Perú</span><span>Enfoque VER–JUZGAR–ACTUAR–REVISAR–CELEBRAR: el método socio-pastoral contextualiza el Corpus en la realidad del aula.</span></div>
+      <div class="experto-row"><span class="experto-nombre">Concilio Vaticano II</span><span>La Eucaristía como fuente y cumbre (LG 11). El Corpus Christi lleva esa cumbre a la vida pública y comunitaria.</span></div>
+      <div class="experto-row"><span class="experto-nombre">Romanos 14,17</span><span>Justicia, paz y gozo en el Espíritu: tres dimensiones que anclan la sesión en un texto bíblico concreto y verificable.</span></div>
+      <div class="experto-row"><span class="experto-nombre">Vaello Orts (2011)</span><span>Gestión del aula con checklist de proceso: hace visible la conducta cooperativa y permite retroalimentarla.</span></div>
+    </div>
+  </div>
+  <button class="btn btn-gris" style="margin-top:12px;" onclick="document.getElementById('panel-expertos').style.display='none'">✕ Cerrar</button>
+</div>
+
+<!-- LAYOUT PRINCIPAL -->
+<div class="main-layout">
+  <div class="sidebar">
+    <h3>📦 Biblioteca de iDevices</h3>
+    <div class="idevice-lista" id="idevice-lista"><div class="idevice-item" onclick="agregarIDeviceAEtapaActual('proposito')">🎯 Propósito / Competencia</div><div class="idevice-item" onclick="agregarIDeviceAEtapaActual('procesador')">📝 Texto enriquecido</div><div class="idevice-item" onclick="agregarIDeviceAEtapaActual('abierta-simple')">✍️ Pregunta abierta simple</div><div class="idevice-item" onclick="agregarIDeviceAEtapaActual('abierta-flexible')">🧠 Pregunta argumentativa</div><div class="idevice-item" onclick="agregarIDeviceAEtapaActual('cerrada')">🔘 Opción múltiple</div><div class="idevice-item" onclick="agregarIDeviceAEtapaActual('checklist')">✅ Checklist / Lista</div><div class="idevice-item" onclick="agregarIDeviceAEtapaActual('imagen-descripcion')">🖼️ Imagen con descripción</div><div class="idevice-item" onclick="agregarIDeviceAEtapaActual('video')">🎬 Video (URL o archivo)</div><div class="idevice-item" onclick="agregarIDeviceAEtapaActual('lector-voz')">🔊 Lector de voz</div></div>
+    <br>
+    <div style="font-size:0.75rem; color:#666; line-height:1.5;">
+      <strong>💡 Cómo usar:</strong><br>
+      Haz clic en un iDevice para añadirlo a la etapa visible. En modo Profesor puedes editar, mover y eliminar cualquier card.
+    </div>
+  </div>
+  <div class="canvas" id="canvas-principal">
+    <div id="etapas-contenedor">
+    <div class="etapa-contenedor" id="etapa-0">
+      <div class="etapa-header">
+        <h3>👁️ VER</h3>
+        <button class="btn btn-verde btn-pequeno" onclick="agregarIDeviceAEtapa(0)">➕ Agregar iDevice</button>
+      </div>
+      <div class="etapa-cards" id="cards-0">
+        <div class="idevice-card" id="card-0-0">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 👁️ VER – Observar la realidad</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(0,0,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(0,0,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(0,0)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','0','0')"><b>N</b></button>
+      <button onclick="fmt('italic','0','0')"><i>C</i></button>
+      <button onclick="fmt('underline','0','0')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','0','0')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','0','0')">1. Lista</button>
+      <button onclick="insertarTabla('0','0')">📊 Tabla</button>
+    </div>
+    <div id="editor_0_0" class="procesador-contenido" contenteditable="true"><h2 style="color:#2d5a27;">👁️ VER – Observar la realidad</h2>
+      <p><strong>Metodología:</strong> Reconocemos la realidad de nuestra comunidad y la presencia del Corpus Christi en la cultura peruana. Aplicamos la rutina de pensamiento "Veo, Pienso, Me pregunto" (Project Zero, Harvard) ante la imagen de la procesión.</p>
+      <p style="margin-top:10px;"><em>Tiempo estimado: 20 minutos</em></p></div></div></div><div class="idevice-card" id="card-0-1">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">🎯 🎯 Propósito y competencias</span>
+        <span class="tipo-badge">Propósito</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(0,1,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(0,1,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(0,1)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="propósito-card"><div class="prop-row"><span class="prop-label">🎯 COMPETENCIA</span><span> Asume la experiencia del encuentro personal y comunitario con Dios en su proyecto de vida.</span></div><div class="prop-row"><span class="prop-label">📌 CAPACIDAD</span><span> Actúa coherentemente en razón de su fe.</span></div><div class="prop-row"><span class="prop-label">✅ DESEMPEÑO</span><span> Explica, mediante un símbolo visual, cómo el Corpus Christi une a la comunidad expresando justicia, paz y gozo en el Espíritu Santo.</span></div><div class="prop-row"><span class="prop-label">📎 EVIDENCIA</span><span> Alfombra de valores + compromiso semanal escrito.</span></div><div class="prop-row"><span class="prop-label">🎁 PRODUCTO FINAL</span><span> Alfombra de valores diseñada y explicada.</span></div><div class="prop-row"><span class="prop-label">🌟 PROPÓSITO PARA EL ESTUDIANTE</span><span> Al finalizar esta sesión, reconocerás el sentido del Corpus Christi como "alimento que une" (justicia, paz y gozo) y crearás un símbolo visual para tu comunidad.</span></div></div></div></div><div class="idevice-card" id="card-0-2">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 🖼️ El Corpus Christi: signo público de fe</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(0,2,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(0,2,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(0,2)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','0','2')"><b>N</b></button>
+      <button onclick="fmt('italic','0','2')"><i>C</i></button>
+      <button onclick="fmt('underline','0','2')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','0','2')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','0','2')">1. Lista</button>
+      <button onclick="insertarTabla('0','2')">📊 Tabla</button>
+    </div>
+    <div id="editor_0_2" class="procesador-contenido" contenteditable="true"><div style="display:flex; gap:20px; align-items:start; flex-wrap:wrap;">
+        <div style="flex:0 0 auto;">
+          <svg width="200" height="200" viewBox="0 0 200 200" style="background:linear-gradient(135deg,#fce4c4,#fff3dc); border-radius:18px; box-shadow:0 3px 12px rgba(0,0,0,0.15);">
+            <ellipse cx="100" cy="68" rx="30" ry="30" fill="#d4af37" stroke="#a07820" stroke-width="2"></ellipse>
+            <circle cx="100" cy="68" r="18" fill="white" stroke="#d4af37" stroke-width="2"></circle>
+            <text x="100" y="74" text-anchor="middle" font-size="16">✝️</text>
+            <rect x="88" y="98" width="24" height="35" fill="#c9a96e" rx="3"></rect>
+            <ellipse cx="100" cy="148" rx="28" ry="8" fill="#c9a96e"></ellipse>
+            <ellipse cx="76" cy="158" rx="6" ry="4" fill="#e74c3c" transform="rotate(-20,76,158)"></ellipse>
+            <ellipse cx="92" cy="162" rx="5" ry="3" fill="#f39c12"></ellipse>
+            <ellipse cx="108" cy="162" rx="5" ry="3" fill="#e74c3c"></ellipse>
+            <ellipse cx="124" cy="158" rx="6" ry="4" fill="#f39c12" transform="rotate(20,124,158)"></ellipse>
+            <text x="100" y="186" text-anchor="middle" font-size="9" fill="#8b5e3c">CORPUS CHRISTI</text>
+          </svg>
+        </div>
+        <div style="flex:1; min-width:220px;">
+          <p><strong>¿Qué es el Corpus Christi?</strong> Es la fiesta en la que la Iglesia celebra la presencia real de Jesús en la Eucaristía llevando la custodia en procesión por las calles.</p>
+          <ul style="margin:10px 0 0 18px; line-height:2;">
+            <li><strong>La custodia</strong> (círculo dorado) contiene la hostia consagrada.</li>
+            <li><strong>Las alfombras florales</strong> son un acto de arte y devoción comunitaria.</li>
+            <li><strong>La procesión</strong> es un gesto público de fe: el pan sale a la calle.</li>
+            <li><strong>Rom 14,17:</strong> "Justicia, paz y gozo en el Espíritu Santo."</li>
+          </ul>
+        </div>
+      </div></div></div></div><div class="idevice-card" id="card-0-3">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">✍️ 🧠 Rutina: Veo, Pienso, Me pregunto</span>
+        <span class="tipo-badge">Pregunta abierta simple</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(0,3,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(0,3,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(0,3)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="texto-consigna"><strong>Observa la imagen de la custodia y responde las tres partes:</strong><br><br>
+      👁️ <strong>1. VEO (hechos):</strong> ¿Qué colores predominan? ¿Qué objetos reconoces (custodia, hostia, flores)? ¿Cómo visten las personas? ¿Qué hay en el suelo?<br><br>
+      💭 <strong>2. PIENSO (interpretación):</strong> ¿Por qué crees que sacan el pan a la calle? ¿Qué emoción sienten al hacer alfombras? ¿Qué te sugiere "Corpus Christi"?<br><br>
+      ❓ <strong>3. ME PREGUNTO (indagación):</strong> ¿Qué hay dentro de la custodia? ¿Por qué se celebra 60 días después de Pascua? ¿Cómo se relaciona este pan con la justicia, la paz y el gozo?</div><textarea class="campo-respuesta" oninput="guardarSimple(0,3,this.value)" placeholder="Escribe tu respuesta aquí..."></textarea><div id="retro_0_3" class="retro-box visible"><span class="retro-nivel-badge retro-nivel-1">🔴 Nivel 1 — Inicial</span><div style="margin:4px 0;font-size:0.88rem;">📘 Nivel 1 — Inicial: Describes al menos un elemento físico (colores, objetos, vestimenta). Para avanzar al nivel 2, relaciona lo que ves con lo que significa: ¿qué simboliza la custodia? ¿por qué salen a la calle?</div><div style="font-size:0.74rem;color:#666;">📊 Palabras: 0 · Ideas clave detectadas: 0</div></div><div id="metacog_0_3" class="metacog-box">
+      <label>🧠 Autoevaluación metacognitiva</label>
+      <textarea placeholder="¿Qué parte fue más difícil? ¿Qué cambiarías la próxima vez?" oninput="guardarMetacog(0,3,this.value)"></textarea>
+      <div class="metacog-hint">Reflexionar sobre cómo aprendes te ayuda a mejorar más rápido. (Anijovich, 2014)</div>
+    </div><div class="profesor-only">
+        <strong>✏️ Retroalimentación por niveles (visible al evaluar):</strong><br>
+        N1: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(0,3,1,this.value)">📘 Nivel 1 — Inicial: Describes al menos un elemento físico (colores, objetos, vestimenta). Para avanzar al nivel 2, relaciona lo que ves con lo que significa: ¿qué simboliza la custodia? ¿por qué salen a la calle?</textarea>
+        N2: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(0,3,2,this.value)">📙 Nivel 2 — En proceso: Bien. Ya relacionas los símbolos (alfombra, custodia, pan) con su significado. Para llegar al nivel 3, conecta una de tus preguntas con la justicia, la paz o el gozo de Rom 14,17 y propón cómo investigarías la respuesta.</textarea>
+        N3: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(0,3,3,this.value)">🌟 Nivel 3 — Avanzado: Excelente. Has interpretado los símbolos, planteado preguntas profundas y los has conectado con la vida comunitaria. Te invito a investigar una de tus preguntas y compartirla con la clase la próxima semana.</textarea>
+        <strong>⚙️ Configuración:</strong><br>
+        Palabras clave (coma): <input type="text" value="pan, custodia, alfombra, flores, procesión, comunidad, unidad, fe, hostia, gozo, paz, justicia" style="width:100%;margin:4px 0;" onchange="guardarPalabras(0,3,this.value)"><br>
+        <div class="config-row">
+          <label>Mínimo N2: <input type="number" value="20" style="width:70px;" onchange="guardarUmbral(0,3,2,this.value)"></label>
+          <label>Mínimo N3: <input type="number" value="40" style="width:70px;" onchange="guardarUmbral(0,3,3,this.value)"></label>
+        </div>
+        <div class="coop-tip"><strong>💡 Johnson &amp; Johnson:</strong> Tras escribir, pide a los estudiantes que compartan en parejas (2 min): "Lo que más me costó fue… y la próxima vez haría…"</div>
+      </div><div class="ejemplo-respuesta-demo">
+          <div class="ejemplo-respuesta-demo-header" onclick="toggleEjemplos('ej_0_3')">
+            📚 Ejemplos de respuesta por niveles (referencia para el docente) <span>▼</span>
+          </div>
+          <div class="ejemplo-respuesta-demo-body" id="ej_0_3">
+            
+              <div class="nivel-ejemplo n1">
+                <h5>🔴 Nivel 1 — Inicial</h5>
+                <p>Veo una cosa dorada con una cruz. Pienso que es importante. Me pregunto por qué la sacan a la calle.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n2">
+                <h5>🟡 Nivel 2 — En proceso</h5>
+                <p>Veo una custodia dorada que tiene dentro una hostia blanca, y en el suelo hay flores de colores formando diseños. Pienso que la gente la saca a la calle para que todos puedan ver a Jesús y celebrar juntos. Me pregunto si todas las parroquias del Perú hacen lo mismo y qué significa la frase "justicia, paz y gozo".</p>
+              </div>
+            
+              <div class="nivel-ejemplo n3">
+                <h5>🟢 Nivel 3 — Avanzado</h5>
+                <p>VEO: colores dorado, blanco y rojo; la custodia con la hostia consagrada en el centro; personas con ropa elegante y niños con túnicas blancas; en el suelo alfombras florales muy detalladas con pétalos y semillas. PIENSO: sacan el pan a la calle porque Jesús no quiere quedarse encerrado en la iglesia, quiere salir al encuentro de toda la comunidad. Las personas sienten alegría y orgullo al hacer las alfombras porque es su forma de decirle a Dios "preparamos el camino para ti". ME PREGUNTO: ¿Por qué se eligió el pan como símbolo de Jesús y no el agua o el fuego? ¿Cómo se relaciona el hecho de que Jesús sea el pan de vida con la justicia social que nos pide Romanos 14,17? Quiero investigar si hay alfombras del Corpus Christi fuera del Perú.</p>
+              </div>
+            
+            <p style="font-size:0.76rem;color:#888;margin-top:8px;">Estos ejemplos son orientativos para calibrar la evaluación. No son visibles para los estudiantes en modo Estudiante.</p>
+          </div>
+        </div></div></div><div class="idevice-card" id="card-0-4">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">🔘 🔘 ¿Por qué el pan puede detener el tráfico?</span>
+        <span class="tipo-badge">Opción múltiple</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(0,4,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(0,4,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(0,4)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="texto-consigna">¿Por qué el pan, algo tan simple, puede detener el tráfico de una ciudad entera durante el Corpus Christi?</div><div style="padding:6px 0;">
+        <label style="cursor:pointer;">
+          <input type="radio" name="cer_0_4" value="0" onchange="guardarCerrada(0,4,0)">
+          A) Porque es un día feriado y la gente sale a descansar.
+        </label>
+      </div><div style="padding:6px 0;">
+        <label style="cursor:pointer;">
+          <input type="radio" name="cer_0_4" value="1" onchange="guardarCerrada(0,4,1)">
+          B) Porque es sagrado: representa la presencia real de Jesús para los creyentes.
+        </label>
+      </div><div style="padding:6px 0;">
+        <label style="cursor:pointer;">
+          <input type="radio" name="cer_0_4" value="2" onchange="guardarCerrada(0,4,2)">
+          C) Es solo una tradición antigua que se mantiene por costumbre cultural.
+        </label>
+      </div><div id="retro_0_4" class="retro-box"></div><div class="profesor-only"><strong>💬 Retroalimentación por opción:</strong><br>Op A: <input type="text" value="💡 El feriado es el permiso legal, pero eso no explica por qué miles de personas hacen alfombras de flores desde la madrugada. ¿Qué los motiva realmente? Piensa en qué hace que la gente quiera caminar junta detrás de ese pan." style="width:100%;margin:4px 0;" onchange="guardarRetroOp(0,4,0,this.value)"><br>Op B: <input type="text" value="✅ ¡Exacto! La fe transforma un objeto cotidiano en signo de presencia. Para los creyentes, la hostia es el Cuerpo de Cristo; por eso la procesión es un gesto de adoración pública. ¿Qué otras cosas son sagradas para las personas hoy en día?" style="width:100%;margin:4px 0;" onchange="guardarRetroOp(0,4,1,this.value)"><br>Op C: <input type="text" value="🤔 Tienes parte de razón: la tradición es un vehículo. Pero las tradiciones que duran siglos tienen un núcleo de sentido. ¿Cuál crees que es el mensaje que este pan comunica a la ciudad hoy?" style="width:100%;margin:4px 0;" onchange="guardarRetroOp(0,4,2,this.value)"><br></div></div></div>
+      </div>
+    </div>
+  
+    <div class="etapa-contenedor" id="etapa-1">
+      <div class="etapa-header">
+        <h3>⚖️ JUZGAR</h3>
+        <button class="btn btn-verde btn-pequeno" onclick="agregarIDeviceAEtapa(1)">➕ Agregar iDevice</button>
+      </div>
+      <div class="etapa-cards" id="cards-1">
+        <div class="idevice-card" id="card-1-0">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 ⚖️ JUZGAR – Discernir a la luz de la fe</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(1,0,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(1,0,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(1,0)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','1','0')"><b>N</b></button>
+      <button onclick="fmt('italic','1','0')"><i>C</i></button>
+      <button onclick="fmt('underline','1','0')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','1','0')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','1','0')">1. Lista</button>
+      <button onclick="insertarTabla('1','0')">📊 Tabla</button>
+    </div>
+    <div id="editor_1_0" class="procesador-contenido" contenteditable="true"><h2 style="color:#2d5a27;">⚖️ JUZGAR – Discernir a la luz de la fe</h2>
+      <p><strong>Metodología:</strong> Leemos Juan 13,1-17 (el lavatorio de pies) y comparamos la justicia humana con la justicia divina. Respondemos: "¿De qué tiene hambre nuestro corazón?" <em>(Tiempo: 20 min)</em></p></div></div></div><div class="idevice-card" id="card-1-1">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 📖 Juan 13,1-17 · Justicia humana vs. divina</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(1,1,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(1,1,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(1,1)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','1','1')"><b>N</b></button>
+      <button onclick="fmt('italic','1','1')"><i>C</i></button>
+      <button onclick="fmt('underline','1','1')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','1','1')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','1','1')">1. Lista</button>
+      <button onclick="insertarTabla('1','1')">📊 Tabla</button>
+    </div>
+    <div id="editor_1_1" class="procesador-contenido" contenteditable="true"><p><strong>Juan 13,1-17 — El lavatorio de los pies (texto resumido):</strong></p>
+      <blockquote>"Si yo, el Señor y el Maestro, les he lavado los pies, también ustedes deben lavarse los pies unos a otros. Les he puesto el ejemplo para que hagan lo mismo que yo hice con ustedes."</blockquote>
+      <table border="1" style="width:100%; border-collapse:collapse; margin-top:12px;">
+        <thead><tr><th>Aspecto</th><th>Justicia humana</th><th>Justicia divina</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Origen</strong></td><td>Consensos sociales, leyes cambiantes</td><td>Moral universal e inmutable (Dios)</td></tr>
+          <tr><td><strong>Alcance</strong></td><td>Sanciona acciones visibles</td><td>Juzga conciencia e intenciones</td></tr>
+          <tr><td><strong>Método</strong></td><td>Castigo, exclusión</td><td>Restauración, perdón, misericordia</td></tr>
+          <tr><td><strong>Temporalidad</strong></td><td>Aquí y ahora</td><td>Trascendente (vida eterna)</td></tr>
+          <tr><td><strong>Ejemplo bíblico</strong></td><td>Ley del talión</td><td>Jesús perdona a la adúltera (Jn 8)</td></tr>
+        </tbody>
+      </table>
+      <p style="margin-top:12px;"><strong>Preguntas de andamiaje:</strong><br>
+      1. ¿En qué se diferencia la justicia humana (castigar) de la divina (restaurar)?<br>
+      2. ¿Qué pasaría en tu salón si aplicáramos la lógica del servicio de Jesús?<br>
+      3. ¿Qué "hambre" (necesidad) de tu grupo podría calmarse si nos ayudáramos?</p></div></div></div><div class="idevice-card" id="card-1-2">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">🧠 🧠 ¿De qué tiene hambre nuestro corazón?</span>
+        <span class="tipo-badge">Pregunta argumentativa</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(1,2,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(1,2,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(1,2)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="texto-consigna"><strong>Basándote en Juan 13,1-17 y en la tabla de justicia, responde:</strong><br><br>
+      "Si el cuerpo necesita pan de harina, ¿de qué tiene hambre nuestro corazón en 2do año?"<br><br>
+      <strong>Preguntas guía:</strong> 1) ¿Justicia humana o divina? 2) ¿Cómo cambiaría el aula si nos sirviéramos? 3) ¿Qué necesidad concreta calmaríamos si nos ayudáramos?</div><div class="tabs-container">
+        <button class="tab-btn activo" onclick="cambiarModFlex(1,2,'simple')">📝 Respuesta libre</button>
+        <button class="tab-btn " onclick="cambiarModFlex(1,2,'argumentativa')">🧠 Estructura argumentativa</button>
+      </div><textarea class="campo-respuesta" oninput="guardarFlex(1,2,'respuestaSimple',this.value)" placeholder="Escribe tu respuesta..."></textarea><div id="retro_1_2" class="retro-box visible"><span class="retro-nivel-badge retro-nivel-1">🔴 Nivel 1 — Inicial</span><div style="margin:4px 0;font-size:0.88rem;">📘 Nivel 1 — Inicial: Identificas una necesidad (justicia, paz, escucha, respeto). Para avanzar, da un ejemplo concreto de una situación que hayas vivido en el aula: ¿qué pasó, quiénes participaron, cómo te sentiste?</div><div style="font-size:0.74rem;color:#666;">📊 Palabras: 0 · Ideas clave detectadas: 0</div></div><div id="metacog_1_2" class="metacog-box">
+      <label>🧠 Autoevaluación metacognitiva</label>
+      <textarea placeholder="¿Qué parte fue más difícil? ¿Qué cambiarías?" oninput="guardarMetacog(1,2,this.value)"></textarea>
+      <div class="metacog-hint">Reflexionar sobre cómo aprendes te ayuda a mejorar más rápido.</div>
+    </div><div class="profesor-only">
+        N1: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(1,2,1,this.value)">📘 Nivel 1 — Inicial: Identificas una necesidad (justicia, paz, escucha, respeto). Para avanzar, da un ejemplo concreto de una situación que hayas vivido en el aula: ¿qué pasó, quiénes participaron, cómo te sentiste?</textarea>
+        N2: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(1,2,2,this.value)">📙 Nivel 2 — En proceso: Buen análisis. Conectas la necesidad con la justicia divina (restaurar en lugar de castigar). Ahora menciona cuándo y cómo aplicarías esa lógica: ¿en qué momento de la semana? ¿con quién?</textarea>
+        N3: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(1,2,3,this.value)">🌟 Nivel 3 — Avanzado: Excelente reflexión. Has conectado el hambre del corazón con la justicia divina y propones una acción concreta y verificable. ¡Comparte este compromiso con alguien fuera del aula esta semana!</textarea>
+        Palabras clave: <input type="text" value="justicia, paz, gozo, servicio, pies, ayudar, perdón, solidaridad, aula, compañero, respeto, escucha" style="width:100%;margin:4px 0;" onchange="guardarPalabras(1,2,this.value)"><br>
+        <div class="config-row">
+          <label>N2 mín: <input type="number" value="30" style="width:65px;" onchange="guardarUmbral(1,2,2,this.value)"></label>
+          <label>N3 mín: <input type="number" value="60" style="width:65px;" onchange="guardarUmbral(1,2,3,this.value)"></label>
+        </div>
+        <div class="coop-tip"><strong>💡 Perkins:</strong> La comprensión se demuestra con el desempeño, no con la memorización. Esta pregunta exige aplicar, no recordar.</div>
+      </div><div class="ejemplo-respuesta-demo">
+          <div class="ejemplo-respuesta-demo-header" onclick="toggleEjemplos('ejf_1_2')">
+            📚 Ejemplos de respuesta por niveles <span>▼</span>
+          </div>
+          <div class="ejemplo-respuesta-demo-body" id="ejf_1_2">
+            
+              <div class="nivel-ejemplo n1">
+                <h5>🔴 N1 — Inicial</h5>
+                <p>Creo que nuestro corazón tiene hambre de respeto porque a veces nos faltamos el respeto en clase.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n2">
+                <h5>🟡 N2 — En proceso</h5>
+                <p>Mi salón tiene hambre de justicia, pero de la justicia divina que dice Jesús: la de restaurar, no castigar. Cuando alguien hace algo mal, todos lo critican y lo excluyen, como la justicia humana. Pero Jesús lavó los pies de todos, incluso de Judas que lo iba a traicionar. Si aplicáramos eso, cuando alguien comete un error, en vez de burlarnos le preguntaríamos qué le pasa y cómo podemos ayudarle. Creo que el martes en el recreo podría empezar por no reírme cuando alguien se equivoca.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n3">
+                <h5>🟢 N3 — Avanzado</h5>
+                <p>Nuestro corazón tiene hambre de paz activa, no solo de ausencia de peleas, sino de la paz que nace del servicio como Jesús la propone en Juan 13. En 2do año hay grupos que no se hablan, insultos en los chats y nadie que dé el primer paso. La justicia humana diría "que pague quien empezó", pero la justicia divina de Jesús dice "lávate los pies tú primero, sin esperar al otro". Esta semana voy a hacer algo concreto: el miércoles en formación voy a acercarme a la persona con quien tengo distancia y voy a saludarla. No espero que ella lo haga primero. Ese es mi pan que quiero dar a mi comunidad, mi alfombra viva de paz.</p>
+              </div>
+            
+          </div>
+        </div></div></div>
+      </div>
+    </div>
+  
+    <div class="etapa-contenedor" id="etapa-2">
+      <div class="etapa-header">
+        <h3>💡 ILUMINAR</h3>
+        <button class="btn btn-verde btn-pequeno" onclick="agregarIDeviceAEtapa(2)">➕ Agregar iDevice</button>
+      </div>
+      <div class="etapa-cards" id="cards-2">
+        <div class="idevice-card" id="card-2-0">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 💡 ILUMINAR – La Palabra nos guía</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(2,0,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(2,0,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(2,0)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','2','0')"><b>N</b></button>
+      <button onclick="fmt('italic','2','0')"><i>C</i></button>
+      <button onclick="fmt('underline','2','0')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','2','0')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','2','0')">1. Lista</button>
+      <button onclick="insertarTabla('2','0')">📊 Tabla</button>
+    </div>
+    <div id="editor_2_0" class="procesador-contenido" contenteditable="true"><h2 style="color:#2d5a27;">💡 ILUMINAR – La Palabra nos guía</h2>
+      <p><strong>Metodología:</strong> Profundizamos en Romanos 14,17 y elegimos un valor concreto (justicia, paz, gozo) para aplicar en el aula. <em>(Tiempo: 15 min)</em></p></div></div></div><div class="idevice-card" id="card-2-1">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 📖 Romanos 14,17: Justicia, paz y gozo</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(2,1,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(2,1,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(2,1)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','2','1')"><b>N</b></button>
+      <button onclick="fmt('italic','2','1')"><i>C</i></button>
+      <button onclick="fmt('underline','2','1')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','2','1')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','2','1')">1. Lista</button>
+      <button onclick="insertarTabla('2','1')">📊 Tabla</button>
+    </div>
+    <div id="editor_2_1" class="procesador-contenido" contenteditable="true"><blockquote><strong>Romanos 14,17:</strong> "Porque el reino de Dios no es comida ni bebida, sino justicia, paz y gozo en el Espíritu Santo."</blockquote>
+      <p>Jesús, al lavar los pies, nos mostró que la verdadera autoridad es servir. El "pan de vida" nos da el Espíritu para construir:</p>
+      <ul style="margin:10px 0 0 20px; line-height:2.2;">
+        <li><strong>Justicia restaurativa</strong>: reparar relaciones, no solo castigar.</li>
+        <li><strong>Paz activa</strong>: construida con gestos concretos de servicio y diálogo.</li>
+        <li><strong>Gozo en el Espíritu</strong>: alegría que nace de vivir con coherencia de fe.</li>
+      </ul>
+      <p style="margin-top:12px;"><strong>Pregunta:</strong> ¿Cuál de estos tres aspectos es el "pan" que más necesita tu salón? ¿Por qué?</p></div></div></div><div class="idevice-card" id="card-2-2">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">✍️ ✍️ Mi valor urgente</span>
+        <span class="tipo-badge">Pregunta abierta simple</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(2,2,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(2,2,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(2,2)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="texto-consigna">¿Qué aspecto (justicia divina, paz activa, gozo en el Espíritu) necesita más tu salón? Explica por qué con un ejemplo concreto y propón una acción para esta semana.</div><textarea class="campo-respuesta" oninput="guardarSimple(2,2,this.value)" placeholder="Escribe tu respuesta aquí..."></textarea><div id="retro_2_2" class="retro-box visible"><span class="retro-nivel-badge retro-nivel-1">🔴 Nivel 1 — Inicial</span><div style="margin:4px 0;font-size:0.88rem;">📘 Nivel 1 — Inicial: Nombras el valor (justicia, paz o gozo). Para avanzar, da una razón concreta basada en algo que observas en tu aula. ¿Qué problema real resolvería ese valor?</div><div style="font-size:0.74rem;color:#666;">📊 Palabras: 0 · Ideas clave detectadas: 0</div></div><div id="metacog_2_2" class="metacog-box">
+      <label>🧠 Autoevaluación metacognitiva</label>
+      <textarea placeholder="¿Qué parte fue más difícil? ¿Qué cambiarías la próxima vez?" oninput="guardarMetacog(2,2,this.value)"></textarea>
+      <div class="metacog-hint">Reflexionar sobre cómo aprendes te ayuda a mejorar más rápido. (Anijovich, 2014)</div>
+    </div><div class="profesor-only">
+        <strong>✏️ Retroalimentación por niveles (visible al evaluar):</strong><br>
+        N1: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(2,2,1,this.value)">📘 Nivel 1 — Inicial: Nombras el valor (justicia, paz o gozo). Para avanzar, da una razón concreta basada en algo que observas en tu aula. ¿Qué problema real resolvería ese valor?</textarea>
+        N2: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(2,2,2,this.value)">📙 Nivel 2 — En proceso: Bien. Explica cómo ese valor podría cambiar una situación concreta del aula. Añade un día o momento específico: "el lunes en el recreo haré…"</textarea>
+        N3: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(2,2,3,this.value)">🌟 Nivel 3 — Avanzado: Excelente. Has conectado el valor con el pan de vida. Tu acción es concreta, tiene día y lugar. El próximo desafío: comparte este compromiso con un familiar esta semana.</textarea>
+        <strong>⚙️ Configuración:</strong><br>
+        Palabras clave (coma): <input type="text" value="justicia, paz, gozo, espíritu, servicio, compartir, respeto, diálogo, aula, semana" style="width:100%;margin:4px 0;" onchange="guardarPalabras(2,2,this.value)"><br>
+        <div class="config-row">
+          <label>Mínimo N2: <input type="number" value="30" style="width:70px;" onchange="guardarUmbral(2,2,2,this.value)"></label>
+          <label>Mínimo N3: <input type="number" value="60" style="width:70px;" onchange="guardarUmbral(2,2,3,this.value)"></label>
+        </div>
+        <div class="coop-tip"><strong>💡 Johnson &amp; Johnson:</strong> Tras escribir, pide a los estudiantes que compartan en parejas (2 min): "Lo que más me costó fue… y la próxima vez haría…"</div>
+      </div><div class="ejemplo-respuesta-demo">
+          <div class="ejemplo-respuesta-demo-header" onclick="toggleEjemplos('ej_2_2')">
+            📚 Ejemplos de respuesta por niveles (referencia para el docente) <span>▼</span>
+          </div>
+          <div class="ejemplo-respuesta-demo-body" id="ej_2_2">
+            
+              <div class="nivel-ejemplo n1">
+                <h5>🔴 Nivel 1 — Inicial</h5>
+                <p>Mi salón necesita paz porque peleamos mucho.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n2">
+                <h5>🟡 Nivel 2 — En proceso</h5>
+                <p>Creo que mi salón necesita más justicia divina porque cuando alguien se equivoca lo critican mucho y nadie le da una segunda oportunidad. Si aplicáramos la justicia de Jesús como dice Romanos 14,17 iríamos a hablar con esa persona y la ayudaríamos a mejorar. Esta semana podría empezar dejando de criticar a mis compañeros cuando se equivocan.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n3">
+                <h5>🟢 Nivel 3 — Avanzado</h5>
+                <p>El valor que más urge en mi salón es el gozo en el Espíritu, porque aunque no hay grandes peleas, hay una tristeza general y una falta de entusiasmo. Nadie se ayuda, cada uno va a lo suyo. Jesús dice en Romanos 14,17 que el reino no es "comida ni bebida" (es decir, no es solo lo material, las notas, el teléfono) sino gozo en el Espíritu, que nace de servir. Mi propuesta concreta: el jueves en la clase de tutoría voy a proponer a mi profesora un "momento de reconocimiento" donde cada uno diga algo positivo de un compañero. Yo empezaré. Ese gozo que yo ponga en marcha es mi alfombra para el Corpus de este año.</p>
+              </div>
+            
+            <p style="font-size:0.76rem;color:#888;margin-top:8px;">Estos ejemplos son orientativos para calibrar la evaluación. No son visibles para los estudiantes en modo Estudiante.</p>
+          </div>
+        </div></div></div>
+      </div>
+    </div>
+  
+    <div class="etapa-contenedor" id="etapa-3">
+      <div class="etapa-header">
+        <h3>🚀 ACTUAR</h3>
+        <button class="btn btn-verde btn-pequeno" onclick="agregarIDeviceAEtapa(3)">➕ Agregar iDevice</button>
+      </div>
+      <div class="etapa-cards" id="cards-3">
+        <div class="idevice-card" id="card-3-0">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 🚀 ACTUAR – Compromiso transformador</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(3,0,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(3,0,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(3,0)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','3','0')"><b>N</b></button>
+      <button onclick="fmt('italic','3','0')"><i>C</i></button>
+      <button onclick="fmt('underline','3','0')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','3','0')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','3','0')">1. Lista</button>
+      <button onclick="insertarTabla('3','0')">📊 Tabla</button>
+    </div>
+    <div id="editor_3_0" class="procesador-contenido" contenteditable="true"><h2 style="color:#2d5a27;">🚀 ACTUAR – Compromiso transformador</h2>
+      <p><strong>Metodología:</strong> Roles cooperativos (Johnson &amp; Johnson), diseño de la alfombra de valores y evaluación del proceso. <em>(Tiempo: 20 min)</em></p></div></div></div><div class="idevice-card" id="card-3-1">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">✅ 🤝 Roles cooperativos del equipo</span>
+        <span class="tipo-badge">Checklist</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(3,1,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(3,1,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(3,1)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,1,0,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">✅ Coordinador: organiza el trabajo y los tiempos</label>
+        </div><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,1,1,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">📝 Secretario: escribe y registra los acuerdos</label>
+        </div><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,1,2,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">🎨 Diseñador: lidera el dibujo de la alfombra</label>
+        </div><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,1,3,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">📦 Gestor de materiales: distribuye los recursos</label>
+        </div><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,1,4,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">🎤 Portavoz: presenta el trabajo al resto de la clase</label>
+        </div></div></div><div class="idevice-card" id="card-3-2">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">✍️ 🎨 Taller: Diseña tu Alfombra de Valores</span>
+        <span class="tipo-badge">Pregunta abierta simple</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(3,2,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(3,2,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(3,2)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="texto-consigna"><strong>Consigna:</strong> Diseña tu alfombra (con palabras o descripción detallada). Incluye obligatoriamente:<br>
+      • Un <strong>círculo blanco central</strong> (Jesús que sirve, el pan de vida).<br>
+      • Alrededor, el <strong>valor elegido</strong> (justicia, paz o gozo) con flores o símbolos que lo representen.<br>
+      • En el borde, una <strong>frase o versículo</strong> que inspire tu compromiso.<br><br>
+      Luego responde: ¿Qué "hambre" calma ese valor en tu comunidad? ¿Cómo ese valor es tu forma de "caminar con Jesús" esta semana?</div><textarea class="campo-respuesta" oninput="guardarSimple(3,2,this.value)" placeholder="Escribe tu respuesta aquí..."></textarea><div id="retro_3_2" class="retro-box visible"><span class="retro-nivel-badge retro-nivel-1">🔴 Nivel 1 — Inicial</span><div style="margin:4px 0;font-size:0.88rem;">📘 Nivel 1 — Inicial: Tienes un valor elegido y el círculo central. Para avanzar, explica qué hambre concreta calma ese valor en tu aula y cómo lo aplicarías esta semana, aunque sea de forma general.</div><div style="font-size:0.74rem;color:#666;">📊 Palabras: 0 · Ideas clave detectadas: 0</div></div><div id="metacog_3_2" class="metacog-box">
+      <label>🧠 Autoevaluación metacognitiva</label>
+      <textarea placeholder="¿Qué parte fue más difícil? ¿Qué cambiarías la próxima vez?" oninput="guardarMetacog(3,2,this.value)"></textarea>
+      <div class="metacog-hint">Reflexionar sobre cómo aprendes te ayuda a mejorar más rápido. (Anijovich, 2014)</div>
+    </div><div class="profesor-only">
+        <strong>✏️ Retroalimentación por niveles (visible al evaluar):</strong><br>
+        N1: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(3,2,1,this.value)">📘 Nivel 1 — Inicial: Tienes un valor elegido y el círculo central. Para avanzar, explica qué hambre concreta calma ese valor en tu aula y cómo lo aplicarías esta semana, aunque sea de forma general.</textarea>
+        N2: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(3,2,2,this.value)">📙 Nivel 2 — En proceso: Bien. Relacionas el valor con el círculo de Jesús. Para el nivel 3, detalla una acción verificable: ¿qué día, en qué lugar, con quién?</textarea>
+        N3: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(3,2,3,this.value)">🌟 Nivel 3 — Avanzado: Excelente diseño y reflexión. Tu alfombra conecta el valor con una necesidad real y propone un compromiso verificable. Es una promesa viva de restauración, paz o alegría. Compártela con tu familia.</textarea>
+        <strong>⚙️ Configuración:</strong><br>
+        Palabras clave (coma): <input type="text" value="justicia, paz, gozo, hambre, calma, semana, colegio, familia, círculo, jesús, servir, compartir, perdonar, ayudar, flores" style="width:100%;margin:4px 0;" onchange="guardarPalabras(3,2,this.value)"><br>
+        <div class="config-row">
+          <label>Mínimo N2: <input type="number" value="35" style="width:70px;" onchange="guardarUmbral(3,2,2,this.value)"></label>
+          <label>Mínimo N3: <input type="number" value="65" style="width:70px;" onchange="guardarUmbral(3,2,3,this.value)"></label>
+        </div>
+        <div class="coop-tip"><strong>💡 Johnson &amp; Johnson:</strong> Tras escribir, pide a los estudiantes que compartan en parejas (2 min): "Lo que más me costó fue… y la próxima vez haría…"</div>
+      </div><div class="ejemplo-respuesta-demo">
+          <div class="ejemplo-respuesta-demo-header" onclick="toggleEjemplos('ej_3_2')">
+            📚 Ejemplos de respuesta por niveles (referencia para el docente) <span>▼</span>
+          </div>
+          <div class="ejemplo-respuesta-demo-body" id="ej_3_2">
+            
+              <div class="nivel-ejemplo n1">
+                <h5>🔴 Nivel 1 — Inicial</h5>
+                <p>Mi alfombra tiene un círculo blanco en el centro con una cruz y alrededor pongo flores rojas que representan el amor. El valor es el amor.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n2">
+                <h5>🟡 Nivel 2 — En proceso</h5>
+                <p>Mi alfombra tiene en el centro un círculo blanco con la hostia y la cruz, que representa a Jesús que se da como pan. Alrededor pongo girasoles amarillos que para mí representan el gozo, porque el girasol siempre mira hacia la luz como nosotros debemos mirar hacia Jesús. En el borde escribo "El gozo del Señor es mi fuerza" (Nehemías 8,10). El hambre que calma en mi salón es la tristeza y el desánimo. Esta semana, el miércoles, voy a felicitar a tres compañeros por algo que hagan bien.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n3">
+                <h5>🟢 Nivel 3 — Avanzado</h5>
+                <p>Mi alfombra de valores: en el centro, un círculo blanco con la hostia consagrada y las letras IHS, símbolo de Jesús que se da por nosotros. Alrededor, pongo ramas de olivo (paz) entrelazadas con espigas de trigo (pan/justicia), formando un tejido que simboliza que paz y justicia no pueden separarse. En el borde exterior, la frase de Romanos 14,17: "El reino de Dios: justicia, paz y gozo en el Espíritu." El hambre que calma en mi comunidad es la injusticia invisible: los compañeros que siempre quedan fuera de los grupos, los que son ignorados. Mi compromiso verificable: esta semana el lunes en el almuerzo me siento con alguien que normalmente come solo. El jueves informo a mi familia cómo me fue. Eso es mi alfombra hecha vida.</p>
+              </div>
+            
+            <p style="font-size:0.76rem;color:#888;margin-top:8px;">Estos ejemplos son orientativos para calibrar la evaluación. No son visibles para los estudiantes en modo Estudiante.</p>
+          </div>
+        </div></div></div><div class="idevice-card" id="card-3-3">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">✍️ 🌍 Impacto más allá del aula</span>
+        <span class="tipo-badge">Pregunta abierta simple</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(3,3,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(3,3,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(3,3)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="texto-consigna">¿A quién fuera de este salón le servirá tu alfombra de valores? ¿Cómo podría inspirar a otros (familia, vecinos, comunidad)?</div><textarea class="campo-respuesta" oninput="guardarSimple(3,3,this.value)" placeholder="Escribe tu respuesta aquí..."></textarea><div id="retro_3_3" class="retro-box visible"><span class="retro-nivel-badge retro-nivel-1">🔴 Nivel 1 — Inicial</span><div style="margin:4px 0;font-size:0.88rem;">📘 Nivel 1 — Inicial: Nombra una persona o grupo fuera del aula que podría beneficiarse.</div><div style="font-size:0.74rem;color:#666;">📊 Palabras: 0 · Ideas clave detectadas: 0</div></div><div id="metacog_3_3" class="metacog-box">
+      <label>🧠 Autoevaluación metacognitiva</label>
+      <textarea placeholder="¿Qué parte fue más difícil? ¿Qué cambiarías la próxima vez?" oninput="guardarMetacog(3,3,this.value)"></textarea>
+      <div class="metacog-hint">Reflexionar sobre cómo aprendes te ayuda a mejorar más rápido. (Anijovich, 2014)</div>
+    </div><div class="profesor-only">
+        <strong>✏️ Retroalimentación por niveles (visible al evaluar):</strong><br>
+        N1: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(3,3,1,this.value)">📘 Nivel 1 — Inicial: Nombra una persona o grupo fuera del aula que podría beneficiarse.</textarea>
+        N2: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(3,3,2,this.value)">📙 Nivel 2 — En proceso: Describe una acción concreta que esa persona podría hacer inspirada por tu alfombra.</textarea>
+        N3: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(3,3,3,this.value)">🌟 Nivel 3 — Avanzado: Has pensado en el bien común, el corazón del Corpus. Describe cómo podrías compartir tu compromiso con ellos (cuándo, cómo).</textarea>
+        <strong>⚙️ Configuración:</strong><br>
+        Palabras clave (coma): <input type="text" value="familia, comunidad, colegio, barrio, amigos, vecinos, inspirar, ejemplo, compartir, domingo" style="width:100%;margin:4px 0;" onchange="guardarPalabras(3,3,this.value)"><br>
+        <div class="config-row">
+          <label>Mínimo N2: <input type="number" value="25" style="width:70px;" onchange="guardarUmbral(3,3,2,this.value)"></label>
+          <label>Mínimo N3: <input type="number" value="50" style="width:70px;" onchange="guardarUmbral(3,3,3,this.value)"></label>
+        </div>
+        <div class="coop-tip"><strong>💡 Johnson &amp; Johnson:</strong> Tras escribir, pide a los estudiantes que compartan en parejas (2 min): "Lo que más me costó fue… y la próxima vez haría…"</div>
+      </div><div class="ejemplo-respuesta-demo">
+          <div class="ejemplo-respuesta-demo-header" onclick="toggleEjemplos('ej_3_3')">
+            📚 Ejemplos de respuesta por niveles (referencia para el docente) <span>▼</span>
+          </div>
+          <div class="ejemplo-respuesta-demo-body" id="ej_3_3">
+            
+              <div class="nivel-ejemplo n1">
+                <h5>🔴 Nivel 1 — Inicial</h5>
+                <p>Le servirá a mi familia.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n2">
+                <h5>🟡 Nivel 2 — En proceso</h5>
+                <p>Mi alfombra puede inspirar a mi familia porque en casa también hay problemas de comunicación. Si mi mamá ve que yo me esfuerzo por la paz en el colegio, quizás ella también intente dialogar más con mi papá en vez de pelear.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n3">
+                <h5>🟢 Nivel 3 — Avanzado</h5>
+                <p>Mi alfombra de paz activa puede servir a mi familia y también al barrio. El domingo en el almuerzo voy a contar lo que aprendí sobre el Corpus: que Jesús sale a la calle porque la fe no puede quedarse encerrada. Voy a mostrarles mi dibujo y pedirles que cada uno diga un gesto de paz que puede hacer esta semana. Así la alfombra que hice en el colegio se vuelve real en mi casa. Y si funciona, el año que viene quiero proponer a mi parroquia hacer una alfombra de verdad para la procesión del Corpus.</p>
+              </div>
+            
+            <p style="font-size:0.76rem;color:#888;margin-top:8px;">Estos ejemplos son orientativos para calibrar la evaluación. No son visibles para los estudiantes en modo Estudiante.</p>
+          </div>
+        </div></div></div><div class="idevice-card" id="card-3-4">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">✅ ✅ Lista de cotejo del proceso (solo profesor)</span>
+        <span class="tipo-badge">Checklist (solo profesor)</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(3,4,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(3,4,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(3,4)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,4,0,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">Asignaron roles claramente</label>
+        </div><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,4,1,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">Cada integrante cumplió su función</label>
+        </div><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,4,2,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">El diálogo fue respetuoso y activo</label>
+        </div><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,4,3,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">La alfombra incluye círculo central y valor</label>
+        </div><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,4,4,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">La explicación conecta valor con necesidad real</label>
+        </div><div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" onchange="guardarCheck(3,4,5,this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">El compromiso semanal es específico y verificable</label>
+        </div><div class="profesor-only" style="display:block;"><em style="font-size:0.75rem;color:#888;">Solo visible para el profesor</em></div></div></div>
+      </div>
+    </div>
+  
+    <div class="etapa-contenedor" id="etapa-4">
+      <div class="etapa-header">
+        <h3>🔍 REVISAR</h3>
+        <button class="btn btn-verde btn-pequeno" onclick="agregarIDeviceAEtapa(4)">➕ Agregar iDevice</button>
+      </div>
+      <div class="etapa-cards" id="cards-4">
+        <div class="idevice-card" id="card-4-0">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 🔍 REVISAR – Metacognición y consolidación</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(4,0,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(4,0,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(4,0)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','4','0')"><b>N</b></button>
+      <button onclick="fmt('italic','4','0')"><i>C</i></button>
+      <button onclick="fmt('underline','4','0')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','4','0')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','4','0')">1. Lista</button>
+      <button onclick="insertarTabla('4','0')">📊 Tabla</button>
+    </div>
+    <div id="editor_4_0" class="procesador-contenido" contenteditable="true"><h2 style="color:#2d5a27;">🔍 REVISAR – Metacognición y consolidación</h2>
+      <p><strong>Metodología:</strong> Rutinas de pensamiento para consolidar el aprendizaje. <em>(Tiempo: 10 min)</em></p></div></div></div><div class="idevice-card" id="card-4-1">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">✍️ 🔄 Antes pensaba / Ahora pienso</span>
+        <span class="tipo-badge">Pregunta abierta simple</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(4,1,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(4,1,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(4,1)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="texto-consigna">Completa con honestidad:
+• Antes pensaba que el Corpus Christi era...
+• Ahora pienso que es...</div><textarea class="campo-respuesta" oninput="guardarSimple(4,1,this.value)" placeholder="Escribe tu respuesta aquí..."></textarea><div id="retro_4_1" class="retro-box visible"><span class="retro-nivel-badge retro-nivel-1">🔴 Nivel 1 — Inicial</span><div style="margin:4px 0;font-size:0.88rem;">📘 Nivel 1 — Inicial: Has identificado un cambio. ¿Qué fue lo que más te sorprendió de la sesión?</div><div style="font-size:0.74rem;color:#666;">📊 Palabras: 0 · Ideas clave detectadas: 0</div></div><div id="metacog_4_1" class="metacog-box">
+      <label>🧠 Autoevaluación metacognitiva</label>
+      <textarea placeholder="¿Qué parte fue más difícil? ¿Qué cambiarías la próxima vez?" oninput="guardarMetacog(4,1,this.value)"></textarea>
+      <div class="metacog-hint">Reflexionar sobre cómo aprendes te ayuda a mejorar más rápido. (Anijovich, 2014)</div>
+    </div><div class="profesor-only">
+        <strong>✏️ Retroalimentación por niveles (visible al evaluar):</strong><br>
+        N1: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(4,1,1,this.value)">📘 Nivel 1 — Inicial: Has identificado un cambio. ¿Qué fue lo que más te sorprendió de la sesión?</textarea>
+        N2: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(4,1,2,this.value)">📙 Nivel 2 — En proceso: Bien. ¿Cómo explicarías este cambio a un amigo? ¿Qué le dirías sobre el pan que sale a la calle y los valores?</textarea>
+        N3: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(4,1,3,this.value)">🌟 Nivel 3 — Avanzado: Has captado la esencia: el pan que sale de la iglesia para unir al mundo. ¿Cómo transmitirías esto a tu familia?</textarea>
+        <strong>⚙️ Configuración:</strong><br>
+        Palabras clave (coma): <input type="text" value="antes, ahora, cambiar, comprender, unir, comunidad, fiesta, eucaristía, alfombra, pan, justicia" style="width:100%;margin:4px 0;" onchange="guardarPalabras(4,1,this.value)"><br>
+        <div class="config-row">
+          <label>Mínimo N2: <input type="number" value="25" style="width:70px;" onchange="guardarUmbral(4,1,2,this.value)"></label>
+          <label>Mínimo N3: <input type="number" value="50" style="width:70px;" onchange="guardarUmbral(4,1,3,this.value)"></label>
+        </div>
+        <div class="coop-tip"><strong>💡 Johnson &amp; Johnson:</strong> Tras escribir, pide a los estudiantes que compartan en parejas (2 min): "Lo que más me costó fue… y la próxima vez haría…"</div>
+      </div><div class="ejemplo-respuesta-demo">
+          <div class="ejemplo-respuesta-demo-header" onclick="toggleEjemplos('ej_4_1')">
+            📚 Ejemplos de respuesta por niveles (referencia para el docente) <span>▼</span>
+          </div>
+          <div class="ejemplo-respuesta-demo-body" id="ej_4_1">
+            
+              <div class="nivel-ejemplo n1">
+                <h5>🔴 Nivel 1 — Inicial</h5>
+                <p>Antes pensaba que era solo una fiesta religiosa. Ahora pienso que es más importante.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n2">
+                <h5>🟡 Nivel 2 — En proceso</h5>
+                <p>Antes pensaba que el Corpus Christi era solo una procesión bonita con alfombras de flores. Ahora pienso que es una forma de decirle al mundo que Jesús no se queda encerrado en la iglesia sino que quiere salir a transformar la realidad con justicia, paz y gozo como dice Romanos 14,17.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n3">
+                <h5>🟢 Nivel 3 — Avanzado</h5>
+                <p>Antes pensaba que el Corpus era una tradición cultural, como el carnaval, algo que se hace por costumbre sin pensar mucho en el fondo. Ahora pienso que es el acto más subversivo que hace la Iglesia: sacar a Jesús a la calle, en medio del tráfico, de los problemas reales, y decir "Él está aquí, con ustedes". La alfombra que hacemos nosotros en clase es lo mismo: sacar la fe de la cabeza y ponerla en acciones de justicia, paz y gozo que otros puedan ver y tocar. Me llevo el compromiso de ser alfombra yo mismo esta semana.</p>
+              </div>
+            
+            <p style="font-size:0.76rem;color:#888;margin-top:8px;">Estos ejemplos son orientativos para calibrar la evaluación. No son visibles para los estudiantes en modo Estudiante.</p>
+          </div>
+        </div></div></div><div class="idevice-card" id="card-4-2">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">✍️ 🧠 Metacognición: ¿Cómo aprendí hoy?</span>
+        <span class="tipo-badge">Pregunta abierta simple</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(4,2,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(4,2,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(4,2)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="texto-consigna">Responde estas tres preguntas con sinceridad:
+1. ¿Qué aprendí sobre justicia, paz y gozo en el Corpus Christi?
+2. ¿Cómo lo aprendí? (¿qué actividad me ayudó más?)
+3. ¿Para qué me servirá en mi vida concreta esta semana?</div><textarea class="campo-respuesta" oninput="guardarSimple(4,2,this.value)" placeholder="Escribe tu respuesta aquí..."></textarea><div id="retro_4_2" class="retro-box visible"><span class="retro-nivel-badge retro-nivel-1">🔴 Nivel 1 — Inicial</span><div style="margin:4px 0;font-size:0.88rem;">📘 Nivel 1 — Inicial: Responde cada pregunta con al menos una frase. Sé específico en la pregunta 3: ¿qué harás exactamente?</div><div style="font-size:0.74rem;color:#666;">📊 Palabras: 0 · Ideas clave detectadas: 0</div></div><div id="metacog_4_2" class="metacog-box">
+      <label>🧠 Autoevaluación metacognitiva</label>
+      <textarea placeholder="¿Qué parte fue más difícil? ¿Qué cambiarías la próxima vez?" oninput="guardarMetacog(4,2,this.value)"></textarea>
+      <div class="metacog-hint">Reflexionar sobre cómo aprendes te ayuda a mejorar más rápido. (Anijovich, 2014)</div>
+    </div><div class="profesor-only">
+        <strong>✏️ Retroalimentación por niveles (visible al evaluar):</strong><br>
+        N1: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(4,2,1,this.value)">📘 Nivel 1 — Inicial: Responde cada pregunta con al menos una frase. Sé específico en la pregunta 3: ¿qué harás exactamente?</textarea>
+        N2: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(4,2,2,this.value)">📙 Nivel 2 — En proceso: Bien. Añade un ejemplo personal de cómo aplicarás lo aprendido: ¿dónde, cuándo, con quién?</textarea>
+        N3: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(4,2,3,this.value)">🌟 Nivel 3 — Avanzado: Reflexión profunda y compromiso concreto. Tu aprendizaje ya es acción transformadora.</textarea>
+        <strong>⚙️ Configuración:</strong><br>
+        Palabras clave (coma): <input type="text" value="aprendí, justicia, paz, gozo, servicio, ayudar, cambiar, comunidad, fe, actividad, semana" style="width:100%;margin:4px 0;" onchange="guardarPalabras(4,2,this.value)"><br>
+        <div class="config-row">
+          <label>Mínimo N2: <input type="number" value="30" style="width:70px;" onchange="guardarUmbral(4,2,2,this.value)"></label>
+          <label>Mínimo N3: <input type="number" value="60" style="width:70px;" onchange="guardarUmbral(4,2,3,this.value)"></label>
+        </div>
+        <div class="coop-tip"><strong>💡 Johnson &amp; Johnson:</strong> Tras escribir, pide a los estudiantes que compartan en parejas (2 min): "Lo que más me costó fue… y la próxima vez haría…"</div>
+      </div><div class="ejemplo-respuesta-demo">
+          <div class="ejemplo-respuesta-demo-header" onclick="toggleEjemplos('ej_4_2')">
+            📚 Ejemplos de respuesta por niveles (referencia para el docente) <span>▼</span>
+          </div>
+          <div class="ejemplo-respuesta-demo-body" id="ej_4_2">
+            
+              <div class="nivel-ejemplo n1">
+                <h5>🔴 Nivel 1 — Inicial</h5>
+                <p>1. Aprendí que la justicia de Dios es diferente. 2. Con la tabla. 3. Me servirá para ser mejor.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n2">
+                <h5>🟡 Nivel 2 — En proceso</h5>
+                <p>1. Aprendí que justicia, paz y gozo no son conceptos abstractos sino actitudes concretas que podemos vivir en el aula. 2. Lo aprendí mejor con el ejercicio de la alfombra porque tuve que pensar en qué valor necesita mi salón de verdad. 3. Me servirá para esta semana cuando haya un conflicto, intentar responder como Jesús: restaurando, no castigando.</p>
+              </div>
+            
+              <div class="nivel-ejemplo n3">
+                <h5>🟢 Nivel 3 — Avanzado</h5>
+                <p>1. Aprendí que el Corpus Christi es la fiesta en la que la Iglesia "sale de sí misma" para dar a la comunidad lo que más tiene: a Jesús, el pan que da vida. Y que eso implica tres compromisos prácticos: buscar justicia restaurativa, construir paz activa y vivir el gozo del servicio como lo describe Rom 14,17. 2. Lo aprendí mejor con la pregunta "¿de qué tiene hambre nuestro corazón?" porque me obligó a mirar mi aula de verdad y no solo dar una respuesta teórica. La actividad cooperativa con roles también ayudó: ver que cada uno puede aportar algo diferente es ya una imagen de justicia. 3. Esta semana, concretamente, voy a aplicar la paz activa: el martes me acerco a un compañero con quien hay distancia y lo saludo de manera genuina. El viernes le cuento a mi mamá lo que aprendí sobre el Corpus. Eso es lo que me llevo.</p>
+              </div>
+            
+            <p style="font-size:0.76rem;color:#888;margin-top:8px;">Estos ejemplos son orientativos para calibrar la evaluación. No son visibles para los estudiantes en modo Estudiante.</p>
+          </div>
+        </div></div></div>
+      </div>
+    </div>
+  
+    <div class="etapa-contenedor" id="etapa-5">
+      <div class="etapa-header">
+        <h3>🎉 CELEBRAR</h3>
+        <button class="btn btn-verde btn-pequeno" onclick="agregarIDeviceAEtapa(5)">➕ Agregar iDevice</button>
+      </div>
+      <div class="etapa-cards" id="cards-5">
+        <div class="idevice-card" id="card-5-0">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 🎉 CELEBRAR – Rito de cierre y envío</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(5,0,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(5,0,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(5,0)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','5','0')"><b>N</b></button>
+      <button onclick="fmt('italic','5','0')"><i>C</i></button>
+      <button onclick="fmt('underline','5','0')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','5','0')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','5','0')">1. Lista</button>
+      <button onclick="insertarTabla('5','0')">📊 Tabla</button>
+    </div>
+    <div id="editor_5_0" class="procesador-contenido" contenteditable="true"><h2 style="color:#2d5a27;">🎉 CELEBRAR – Rito de cierre y envío</h2>
+      <p><strong>Metodología:</strong> Oración comunitaria, compromiso semanal escrito y evaluación con rúbrica. <em>(Tiempo: 5 min)</em></p></div></div></div><div class="idevice-card" id="card-5-1">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 🙏 Oración de envío y compromiso semanal</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(5,1,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(5,1,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(5,1)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','5','1')"><b>N</b></button>
+      <button onclick="fmt('italic','5','1')"><i>C</i></button>
+      <button onclick="fmt('underline','5','1')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','5','1')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','5','1')">1. Lista</button>
+      <button onclick="insertarTabla('5','1')">📊 Tabla</button>
+    </div>
+    <div id="editor_5_1" class="procesador-contenido" contenteditable="true"><p><strong>Instrucción:</strong> Pónganse de pie. Un momento de silencio. Escuchen la oración.</p>
+      <blockquote>"Señor, gracias por el pan que nos reúne y nos transforma.<br>
+      Danos tu Espíritu para vivir justicia, paz y gozo en nuestra comunidad.<br>
+      Ayúdanos a servir como Jesús lavó los pies, sin esperar a que el otro empiece.<br>
+      Que nuestra alfombra de valores sea una promesa que cumpliremos esta semana. Amén."</blockquote>
+      <p style="margin-top:14px;"><strong>✍️ Mi compromiso semanal:</strong> (elige uno: justicia, paz o gozo)</p>
+      <textarea rows="3" style="width:100%; border-radius:12px; padding:10px; border:2px solid #c9a96e; font-family:inherit; font-size:0.9rem;" placeholder="Esta semana voy a... (escribe algo concreto: qué, cuándo, con quién)"></textarea></div></div></div><div class="idevice-card" id="card-5-2">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">📝 📊 Rúbrica de evaluación final (solo profesor)</span>
+        <span class="tipo-badge">Procesador</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(5,2,'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(5,2,'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(5,2)" title="Eliminar">🗑️</button>
+        
+      </div>
+    </div>
+    <div class="idevice-card-body"><div class="toolbar-editor">
+      <button onclick="fmt('bold','5','2')"><b>N</b></button>
+      <button onclick="fmt('italic','5','2')"><i>C</i></button>
+      <button onclick="fmt('underline','5','2')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','5','2')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','5','2')">1. Lista</button>
+      <button onclick="insertarTabla('5','2')">📊 Tabla</button>
+    </div>
+    <div id="editor_5_2" class="procesador-contenido" contenteditable="true"><div class="rubrica-final">
+      <table>
+        <thead><tr><th>Criterio</th><th>AD — Logro destacado (2 pts)</th><th>A — Logro esperado (1 pt)</th><th>B/C — En proceso (0 pts)</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Símbolo del pan</strong></td><td>Círculo blanco + valor integrados coherentemente con justicia/paz/gozo</td><td>Presente pero la explicación es vaga o no conecta con Rom 14,17</td><td>No hay círculo central o falta el valor</td></tr>
+          <tr><td><strong>Valor elegido</strong></td><td>Conecta justicia, paz o gozo con una acción concreta y verificable</td><td>Valor adecuado, pero la acción es demasiado general</td><td>El valor no está claro o no hay acción propuesta</td></tr>
+          <tr><td><strong>Fundamentación bíblica</strong></td><td>Cita o parafrasea correctamente Juan 13 o Rom 14,17 y los aplica</td><td>Menciona el texto bíblico pero no lo aplica a su realidad</td><td>No hay referencia bíblica</td></tr>
+          <tr><td><strong>Creatividad y esfuerzo</strong></td><td>Diseño original, esforzado, con detalles simbólicos propios</td><td>Cumple la consigna pero el diseño es simple</td><td>Incompleto o copiado sin elaboración propia</td></tr>
+          <tr><td><strong>Compromiso semanal</strong></td><td>Compromiso específico, medible, con día/hora/persona identificada</td><td>Compromiso realista pero poco específico</td><td>Vago, no escrito o no verificable</td></tr>
+        </tbody>
+      </table>
+      <p style="margin-top:10px;"><strong>Puntaje máximo: 10 pts.</strong> Escala: 10-9 AD | 8-7 A | 6-5 B | 4-0 C.</p>
+      </div></div></div></div>
+      </div>
+    </div>
+  </div>
+  </div>
+</div>
+
+</div><!-- fin .app -->
+
+<script>
+// ============================================================
+// CATÁLOGO DE IDEVICES
+// ============================================================
+const CATALOGO = [
+  { tipo: 'proposito', icono: '🎯', nombre: 'Propósito / Competencia' },
+  { tipo: 'procesador', icono: '📝', nombre: 'Texto enriquecido' },
+  { tipo: 'abierta-simple', icono: '✍️', nombre: 'Pregunta abierta simple' },
+  { tipo: 'abierta-flexible', icono: '🧠', nombre: 'Pregunta argumentativa' },
+  { tipo: 'cerrada', icono: '🔘', nombre: 'Opción múltiple' },
+  { tipo: 'checklist', icono: '✅', nombre: 'Checklist / Lista' },
+  { tipo: 'imagen-descripcion', icono: '🖼️', nombre: 'Imagen con descripción' },
+  { tipo: 'video', icono: '🎬', nombre: 'Video (URL o archivo)' },
+  { tipo: 'lector-voz', icono: '🔊', nombre: 'Lector de voz' }
+];
+
+function datosPorDefecto(tipo) {
+  const base = { tipo, titulo: '', tipoTexto: '', respuesta: '' };
+  if (tipo === 'proposito') return { ...base, tipoTexto: 'Propósito', texto: 'Escribe aquí el propósito de esta etapa...' };
+  if (tipo === 'procesador') return { ...base, tipoTexto: 'Procesador', contenido: '<p>Escribe el contenido aquí...</p>' };
+  if (tipo === 'abierta-simple') return { ...base, tipoTexto: 'Pregunta abierta simple', pregunta: '¿Tu pregunta aquí?', respuesta: '', retro: { nivel1: '', nivel2: '', nivel3: '' }, palabrasClave: '', umbralN2: 25, umbralN3: 50 };
+  if (tipo === 'abierta-flexible') return { ...base, tipoTexto: 'Pregunta argumentativa', pregunta: '¿Tu pregunta aquí?', modoRespuesta: 'simple', respuestaSimple: '', tesis: '', razones: '', evidencia: '', retro: { nivel1: '', nivel2: '', nivel3: '' }, palabrasClave: '', umbralN2: 30, umbralN3: 60 };
+  if (tipo === 'cerrada') return { ...base, tipoTexto: 'Opción múltiple', pregunta: '¿Tu pregunta?', opciones: ['Opción A', 'Opción B', 'Opción C'], respuestaEstudiante: null, retroPorOpcion: ['', '', ''] };
+  if (tipo === 'checklist') return { ...base, tipoTexto: 'Checklist', items: ['Tarea 1', 'Tarea 2', 'Tarea 3'], completados: [false, false, false] };
+  if (tipo === 'imagen-descripcion') return { ...base, tipoTexto: 'Imagen', descripcion: '' };
+  if (tipo === 'video') return { ...base, tipoTexto: 'Video', url: '' };
+  if (tipo === 'lector-voz') return { ...base, tipoTexto: 'Lector de voz' };
+  return base;
+}
+
+// ============================================================
+// DATOS DE LA SESIÓN — CON RESPUESTAS DE EJEMPLO PRECARGADAS
+// ============================================================
+let etapas = [
+  { id: 0, nombre: 'VER', icono: '👁️', iDevices: [
+    { tipo: 'procesador', titulo: '👁️ VER – Observar la realidad', tipoTexto: 'Procesador',
+      contenido: `<h2 style="color:#2d5a27;">👁️ VER – Observar la realidad</h2>
+      <p><strong>Metodología:</strong> Reconocemos la realidad de nuestra comunidad y la presencia del Corpus Christi en la cultura peruana. Aplicamos la rutina de pensamiento "Veo, Pienso, Me pregunto" (Project Zero, Harvard) ante la imagen de la procesión.</p>
+      <p style="margin-top:10px;"><em>Tiempo estimado: 20 minutos</em></p>` },
+    { tipo: 'proposito', titulo: '🎯 Propósito y competencias', tipoTexto: 'Propósito',
+      texto: `🎯 COMPETENCIA: Asume la experiencia del encuentro personal y comunitario con Dios en su proyecto de vida.\n📌 CAPACIDAD: Actúa coherentemente en razón de su fe.\n✅ DESEMPEÑO: Explica, mediante un símbolo visual, cómo el Corpus Christi une a la comunidad expresando justicia, paz y gozo en el Espíritu Santo.\n📎 EVIDENCIA: Alfombra de valores + compromiso semanal escrito.\n🎁 PRODUCTO FINAL: Alfombra de valores diseñada y explicada.\n🌟 PROPÓSITO PARA EL ESTUDIANTE: Al finalizar esta sesión, reconocerás el sentido del Corpus Christi como "alimento que une" (justicia, paz y gozo) y crearás un símbolo visual para tu comunidad.` },
+    { tipo: 'procesador', titulo: '🖼️ El Corpus Christi: signo público de fe', tipoTexto: 'Procesador',
+      contenido: `<div style="display:flex; gap:20px; align-items:start; flex-wrap:wrap;">
+        <div style="flex:0 0 auto;">
+          <svg width="200" height="200" viewBox="0 0 200 200" style="background:linear-gradient(135deg,#fce4c4,#fff3dc); border-radius:18px; box-shadow:0 3px 12px rgba(0,0,0,0.15);">
+            <ellipse cx="100" cy="68" rx="30" ry="30" fill="#d4af37" stroke="#a07820" stroke-width="2"/>
+            <circle cx="100" cy="68" r="18" fill="white" stroke="#d4af37" stroke-width="2"/>
+            <text x="100" y="74" text-anchor="middle" font-size="16">✝️</text>
+            <rect x="88" y="98" width="24" height="35" fill="#c9a96e" rx="3"/>
+            <ellipse cx="100" cy="148" rx="28" ry="8" fill="#c9a96e"/>
+            <ellipse cx="76" cy="158" rx="6" ry="4" fill="#e74c3c" transform="rotate(-20,76,158)"/>
+            <ellipse cx="92" cy="162" rx="5" ry="3" fill="#f39c12"/>
+            <ellipse cx="108" cy="162" rx="5" ry="3" fill="#e74c3c"/>
+            <ellipse cx="124" cy="158" rx="6" ry="4" fill="#f39c12" transform="rotate(20,124,158)"/>
+            <text x="100" y="186" text-anchor="middle" font-size="9" fill="#8b5e3c">CORPUS CHRISTI</text>
+          </svg>
+        </div>
+        <div style="flex:1; min-width:220px;">
+          <p><strong>¿Qué es el Corpus Christi?</strong> Es la fiesta en la que la Iglesia celebra la presencia real de Jesús en la Eucaristía llevando la custodia en procesión por las calles.</p>
+          <ul style="margin:10px 0 0 18px; line-height:2;">
+            <li><strong>La custodia</strong> (círculo dorado) contiene la hostia consagrada.</li>
+            <li><strong>Las alfombras florales</strong> son un acto de arte y devoción comunitaria.</li>
+            <li><strong>La procesión</strong> es un gesto público de fe: el pan sale a la calle.</li>
+            <li><strong>Rom 14,17:</strong> "Justicia, paz y gozo en el Espíritu Santo."</li>
+          </ul>
+        </div>
+      </div>` },
+    { tipo: 'abierta-simple', titulo: '🧠 Rutina: Veo, Pienso, Me pregunto', tipoTexto: 'Pregunta abierta simple',
+      pregunta: `<strong>Observa la imagen de la custodia y responde las tres partes:</strong><br><br>
+      👁️ <strong>1. VEO (hechos):</strong> ¿Qué colores predominan? ¿Qué objetos reconoces (custodia, hostia, flores)? ¿Cómo visten las personas? ¿Qué hay en el suelo?<br><br>
+      💭 <strong>2. PIENSO (interpretación):</strong> ¿Por qué crees que sacan el pan a la calle? ¿Qué emoción sienten al hacer alfombras? ¿Qué te sugiere "Corpus Christi"?<br><br>
+      ❓ <strong>3. ME PREGUNTO (indagación):</strong> ¿Qué hay dentro de la custodia? ¿Por qué se celebra 60 días después de Pascua? ¿Cómo se relaciona este pan con la justicia, la paz y el gozo?`,
+      respuesta: '', retro: {
+        nivel1: '📘 Nivel 1 — Inicial: Describes al menos un elemento físico (colores, objetos, vestimenta). Para avanzar al nivel 2, relaciona lo que ves con lo que significa: ¿qué simboliza la custodia? ¿por qué salen a la calle?',
+        nivel2: '📙 Nivel 2 — En proceso: Bien. Ya relacionas los símbolos (alfombra, custodia, pan) con su significado. Para llegar al nivel 3, conecta una de tus preguntas con la justicia, la paz o el gozo de Rom 14,17 y propón cómo investigarías la respuesta.',
+        nivel3: '🌟 Nivel 3 — Avanzado: Excelente. Has interpretado los símbolos, planteado preguntas profundas y los has conectado con la vida comunitaria. Te invito a investigar una de tus preguntas y compartirla con la clase la próxima semana.'
+      }, palabrasClave: 'pan, custodia, alfombra, flores, procesión, comunidad, unidad, fe, hostia, gozo, paz, justicia', umbralN2: 20, umbralN3: 40,
+      // EJEMPLOS DE RESPUESTA PARA CLASE
+      ejemplosClase: [
+        { nivel: 1, texto: 'Veo una cosa dorada con una cruz. Pienso que es importante. Me pregunto por qué la sacan a la calle.' },
+        { nivel: 2, texto: 'Veo una custodia dorada que tiene dentro una hostia blanca, y en el suelo hay flores de colores formando diseños. Pienso que la gente la saca a la calle para que todos puedan ver a Jesús y celebrar juntos. Me pregunto si todas las parroquias del Perú hacen lo mismo y qué significa la frase "justicia, paz y gozo".' },
+        { nivel: 3, texto: 'VEO: colores dorado, blanco y rojo; la custodia con la hostia consagrada en el centro; personas con ropa elegante y niños con túnicas blancas; en el suelo alfombras florales muy detalladas con pétalos y semillas. PIENSO: sacan el pan a la calle porque Jesús no quiere quedarse encerrado en la iglesia, quiere salir al encuentro de toda la comunidad. Las personas sienten alegría y orgullo al hacer las alfombras porque es su forma de decirle a Dios "preparamos el camino para ti". ME PREGUNTO: ¿Por qué se eligió el pan como símbolo de Jesús y no el agua o el fuego? ¿Cómo se relaciona el hecho de que Jesús sea el pan de vida con la justicia social que nos pide Romanos 14,17? Quiero investigar si hay alfombras del Corpus Christi fuera del Perú.' }
+      ]
+    },
+    { tipo: 'cerrada', titulo: '🔘 ¿Por qué el pan puede detener el tráfico?', tipoTexto: 'Opción múltiple',
+      pregunta: '¿Por qué el pan, algo tan simple, puede detener el tráfico de una ciudad entera durante el Corpus Christi?',
+      opciones: ['A) Porque es un día feriado y la gente sale a descansar.', 'B) Porque es sagrado: representa la presencia real de Jesús para los creyentes.', 'C) Es solo una tradición antigua que se mantiene por costumbre cultural.'],
+      respuestaEstudiante: null,
+      retroPorOpcion: [
+        '💡 El feriado es el permiso legal, pero eso no explica por qué miles de personas hacen alfombras de flores desde la madrugada. ¿Qué los motiva realmente? Piensa en qué hace que la gente quiera caminar junta detrás de ese pan.',
+        '✅ ¡Exacto! La fe transforma un objeto cotidiano en signo de presencia. Para los creyentes, la hostia es el Cuerpo de Cristo; por eso la procesión es un gesto de adoración pública. ¿Qué otras cosas son sagradas para las personas hoy en día?',
+        '🤔 Tienes parte de razón: la tradición es un vehículo. Pero las tradiciones que duran siglos tienen un núcleo de sentido. ¿Cuál crees que es el mensaje que este pan comunica a la ciudad hoy?'
+      ]
+    }
+  ]},
+  { id: 1, nombre: 'JUZGAR', icono: '⚖️', iDevices: [
+    { tipo: 'procesador', titulo: '⚖️ JUZGAR – Discernir a la luz de la fe', tipoTexto: 'Procesador',
+      contenido: `<h2 style="color:#2d5a27;">⚖️ JUZGAR – Discernir a la luz de la fe</h2>
+      <p><strong>Metodología:</strong> Leemos Juan 13,1-17 (el lavatorio de pies) y comparamos la justicia humana con la justicia divina. Respondemos: "¿De qué tiene hambre nuestro corazón?" <em>(Tiempo: 20 min)</em></p>` },
+    { tipo: 'procesador', titulo: '📖 Juan 13,1-17 · Justicia humana vs. divina', tipoTexto: 'Procesador',
+      contenido: `<p><strong>Juan 13,1-17 — El lavatorio de los pies (texto resumido):</strong></p>
+      <blockquote>"Si yo, el Señor y el Maestro, les he lavado los pies, también ustedes deben lavarse los pies unos a otros. Les he puesto el ejemplo para que hagan lo mismo que yo hice con ustedes."</blockquote>
+      <table border="1" style="width:100%; border-collapse:collapse; margin-top:12px;">
+        <thead><tr><th>Aspecto</th><th>Justicia humana</th><th>Justicia divina</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Origen</strong></td><td>Consensos sociales, leyes cambiantes</td><td>Moral universal e inmutable (Dios)</td></tr>
+          <tr><td><strong>Alcance</strong></td><td>Sanciona acciones visibles</td><td>Juzga conciencia e intenciones</td></tr>
+          <tr><td><strong>Método</strong></td><td>Castigo, exclusión</td><td>Restauración, perdón, misericordia</td></tr>
+          <tr><td><strong>Temporalidad</strong></td><td>Aquí y ahora</td><td>Trascendente (vida eterna)</td></tr>
+          <tr><td><strong>Ejemplo bíblico</strong></td><td>Ley del talión</td><td>Jesús perdona a la adúltera (Jn 8)</td></tr>
+        </tbody>
+      </table>
+      <p style="margin-top:12px;"><strong>Preguntas de andamiaje:</strong><br>
+      1. ¿En qué se diferencia la justicia humana (castigar) de la divina (restaurar)?<br>
+      2. ¿Qué pasaría en tu salón si aplicáramos la lógica del servicio de Jesús?<br>
+      3. ¿Qué "hambre" (necesidad) de tu grupo podría calmarse si nos ayudáramos?</p>` },
+    { tipo: 'abierta-flexible', titulo: '🧠 ¿De qué tiene hambre nuestro corazón?', tipoTexto: 'Pregunta argumentativa',
+      pregunta: `<strong>Basándote en Juan 13,1-17 y en la tabla de justicia, responde:</strong><br><br>
+      "Si el cuerpo necesita pan de harina, ¿de qué tiene hambre nuestro corazón en 2do año?"<br><br>
+      <strong>Preguntas guía:</strong> 1) ¿Justicia humana o divina? 2) ¿Cómo cambiaría el aula si nos sirviéramos? 3) ¿Qué necesidad concreta calmaríamos si nos ayudáramos?`,
+      modoRespuesta: 'simple', respuestaSimple: '', tesis: '', razones: '', evidencia: '',
+      retro: {
+        nivel1: '📘 Nivel 1 — Inicial: Identificas una necesidad (justicia, paz, escucha, respeto). Para avanzar, da un ejemplo concreto de una situación que hayas vivido en el aula: ¿qué pasó, quiénes participaron, cómo te sentiste?',
+        nivel2: '📙 Nivel 2 — En proceso: Buen análisis. Conectas la necesidad con la justicia divina (restaurar en lugar de castigar). Ahora menciona cuándo y cómo aplicarías esa lógica: ¿en qué momento de la semana? ¿con quién?',
+        nivel3: '🌟 Nivel 3 — Avanzado: Excelente reflexión. Has conectado el hambre del corazón con la justicia divina y propones una acción concreta y verificable. ¡Comparte este compromiso con alguien fuera del aula esta semana!'
+      }, palabrasClave: 'justicia, paz, gozo, servicio, pies, ayudar, perdón, solidaridad, aula, compañero, respeto, escucha', umbralN2: 30, umbralN3: 60,
+      ejemplosClase: [
+        { nivel: 1, texto: 'Creo que nuestro corazón tiene hambre de respeto porque a veces nos faltamos el respeto en clase.' },
+        { nivel: 2, texto: 'Mi salón tiene hambre de justicia, pero de la justicia divina que dice Jesús: la de restaurar, no castigar. Cuando alguien hace algo mal, todos lo critican y lo excluyen, como la justicia humana. Pero Jesús lavó los pies de todos, incluso de Judas que lo iba a traicionar. Si aplicáramos eso, cuando alguien comete un error, en vez de burlarnos le preguntaríamos qué le pasa y cómo podemos ayudarle. Creo que el martes en el recreo podría empezar por no reírme cuando alguien se equivoca.' },
+        { nivel: 3, texto: 'Nuestro corazón tiene hambre de paz activa, no solo de ausencia de peleas, sino de la paz que nace del servicio como Jesús la propone en Juan 13. En 2do año hay grupos que no se hablan, insultos en los chats y nadie que dé el primer paso. La justicia humana diría "que pague quien empezó", pero la justicia divina de Jesús dice "lávate los pies tú primero, sin esperar al otro". Esta semana voy a hacer algo concreto: el miércoles en formación voy a acercarme a la persona con quien tengo distancia y voy a saludarla. No espero que ella lo haga primero. Ese es mi pan que quiero dar a mi comunidad, mi alfombra viva de paz.' }
+      ]
+    }
+  ]},
+  { id: 2, nombre: 'ILUMINAR', icono: '💡', iDevices: [
+    { tipo: 'procesador', titulo: '💡 ILUMINAR – La Palabra nos guía', tipoTexto: 'Procesador',
+      contenido: `<h2 style="color:#2d5a27;">💡 ILUMINAR – La Palabra nos guía</h2>
+      <p><strong>Metodología:</strong> Profundizamos en Romanos 14,17 y elegimos un valor concreto (justicia, paz, gozo) para aplicar en el aula. <em>(Tiempo: 15 min)</em></p>` },
+    { tipo: 'procesador', titulo: '📖 Romanos 14,17: Justicia, paz y gozo', tipoTexto: 'Procesador',
+      contenido: `<blockquote><strong>Romanos 14,17:</strong> "Porque el reino de Dios no es comida ni bebida, sino justicia, paz y gozo en el Espíritu Santo."</blockquote>
+      <p>Jesús, al lavar los pies, nos mostró que la verdadera autoridad es servir. El "pan de vida" nos da el Espíritu para construir:</p>
+      <ul style="margin:10px 0 0 20px; line-height:2.2;">
+        <li><strong>Justicia restaurativa</strong>: reparar relaciones, no solo castigar.</li>
+        <li><strong>Paz activa</strong>: construida con gestos concretos de servicio y diálogo.</li>
+        <li><strong>Gozo en el Espíritu</strong>: alegría que nace de vivir con coherencia de fe.</li>
+      </ul>
+      <p style="margin-top:12px;"><strong>Pregunta:</strong> ¿Cuál de estos tres aspectos es el "pan" que más necesita tu salón? ¿Por qué?</p>` },
+    { tipo: 'abierta-simple', titulo: '✍️ Mi valor urgente', tipoTexto: 'Pregunta abierta simple',
+      pregunta: '¿Qué aspecto (justicia divina, paz activa, gozo en el Espíritu) necesita más tu salón? Explica por qué con un ejemplo concreto y propón una acción para esta semana.',
+      respuesta: '', retro: {
+        nivel1: '📘 Nivel 1 — Inicial: Nombras el valor (justicia, paz o gozo). Para avanzar, da una razón concreta basada en algo que observas en tu aula. ¿Qué problema real resolvería ese valor?',
+        nivel2: '📙 Nivel 2 — En proceso: Bien. Explica cómo ese valor podría cambiar una situación concreta del aula. Añade un día o momento específico: "el lunes en el recreo haré…"',
+        nivel3: '🌟 Nivel 3 — Avanzado: Excelente. Has conectado el valor con el pan de vida. Tu acción es concreta, tiene día y lugar. El próximo desafío: comparte este compromiso con un familiar esta semana.'
+      }, palabrasClave: 'justicia, paz, gozo, espíritu, servicio, compartir, respeto, diálogo, aula, semana', umbralN2: 30, umbralN3: 60,
+      ejemplosClase: [
+        { nivel: 1, texto: 'Mi salón necesita paz porque peleamos mucho.' },
+        { nivel: 2, texto: 'Creo que mi salón necesita más justicia divina porque cuando alguien se equivoca lo critican mucho y nadie le da una segunda oportunidad. Si aplicáramos la justicia de Jesús como dice Romanos 14,17 iríamos a hablar con esa persona y la ayudaríamos a mejorar. Esta semana podría empezar dejando de criticar a mis compañeros cuando se equivocan.' },
+        { nivel: 3, texto: 'El valor que más urge en mi salón es el gozo en el Espíritu, porque aunque no hay grandes peleas, hay una tristeza general y una falta de entusiasmo. Nadie se ayuda, cada uno va a lo suyo. Jesús dice en Romanos 14,17 que el reino no es "comida ni bebida" (es decir, no es solo lo material, las notas, el teléfono) sino gozo en el Espíritu, que nace de servir. Mi propuesta concreta: el jueves en la clase de tutoría voy a proponer a mi profesora un "momento de reconocimiento" donde cada uno diga algo positivo de un compañero. Yo empezaré. Ese gozo que yo ponga en marcha es mi alfombra para el Corpus de este año.' }
+      ]
+    }
+  ]},
+  { id: 3, nombre: 'ACTUAR', icono: '🚀', iDevices: [
+    { tipo: 'procesador', titulo: '🚀 ACTUAR – Compromiso transformador', tipoTexto: 'Procesador',
+      contenido: `<h2 style="color:#2d5a27;">🚀 ACTUAR – Compromiso transformador</h2>
+      <p><strong>Metodología:</strong> Roles cooperativos (Johnson & Johnson), diseño de la alfombra de valores y evaluación del proceso. <em>(Tiempo: 20 min)</em></p>` },
+    { tipo: 'checklist', titulo: '🤝 Roles cooperativos del equipo', tipoTexto: 'Checklist',
+      items: ['✅ Coordinador: organiza el trabajo y los tiempos', '📝 Secretario: escribe y registra los acuerdos', '🎨 Diseñador: lidera el dibujo de la alfombra', '📦 Gestor de materiales: distribuye los recursos', '🎤 Portavoz: presenta el trabajo al resto de la clase'],
+      completados: [false, false, false, false, false] },
+    { tipo: 'abierta-simple', titulo: '🎨 Taller: Diseña tu Alfombra de Valores', tipoTexto: 'Pregunta abierta simple',
+      pregunta: `<strong>Consigna:</strong> Diseña tu alfombra (con palabras o descripción detallada). Incluye obligatoriamente:<br>
+      • Un <strong>círculo blanco central</strong> (Jesús que sirve, el pan de vida).<br>
+      • Alrededor, el <strong>valor elegido</strong> (justicia, paz o gozo) con flores o símbolos que lo representen.<br>
+      • En el borde, una <strong>frase o versículo</strong> que inspire tu compromiso.<br><br>
+      Luego responde: ¿Qué "hambre" calma ese valor en tu comunidad? ¿Cómo ese valor es tu forma de "caminar con Jesús" esta semana?`,
+      respuesta: '', retro: {
+        nivel1: '📘 Nivel 1 — Inicial: Tienes un valor elegido y el círculo central. Para avanzar, explica qué hambre concreta calma ese valor en tu aula y cómo lo aplicarías esta semana, aunque sea de forma general.',
+        nivel2: '📙 Nivel 2 — En proceso: Bien. Relacionas el valor con el círculo de Jesús. Para el nivel 3, detalla una acción verificable: ¿qué día, en qué lugar, con quién?',
+        nivel3: '🌟 Nivel 3 — Avanzado: Excelente diseño y reflexión. Tu alfombra conecta el valor con una necesidad real y propone un compromiso verificable. Es una promesa viva de restauración, paz o alegría. Compártela con tu familia.'
+      }, palabrasClave: 'justicia, paz, gozo, hambre, calma, semana, colegio, familia, círculo, jesús, servir, compartir, perdonar, ayudar, flores', umbralN2: 35, umbralN3: 65,
+      ejemplosClase: [
+        { nivel: 1, texto: 'Mi alfombra tiene un círculo blanco en el centro con una cruz y alrededor pongo flores rojas que representan el amor. El valor es el amor.' },
+        { nivel: 2, texto: 'Mi alfombra tiene en el centro un círculo blanco con la hostia y la cruz, que representa a Jesús que se da como pan. Alrededor pongo girasoles amarillos que para mí representan el gozo, porque el girasol siempre mira hacia la luz como nosotros debemos mirar hacia Jesús. En el borde escribo "El gozo del Señor es mi fuerza" (Nehemías 8,10). El hambre que calma en mi salón es la tristeza y el desánimo. Esta semana, el miércoles, voy a felicitar a tres compañeros por algo que hagan bien.' },
+        { nivel: 3, texto: 'Mi alfombra de valores: en el centro, un círculo blanco con la hostia consagrada y las letras IHS, símbolo de Jesús que se da por nosotros. Alrededor, pongo ramas de olivo (paz) entrelazadas con espigas de trigo (pan/justicia), formando un tejido que simboliza que paz y justicia no pueden separarse. En el borde exterior, la frase de Romanos 14,17: "El reino de Dios: justicia, paz y gozo en el Espíritu." El hambre que calma en mi comunidad es la injusticia invisible: los compañeros que siempre quedan fuera de los grupos, los que son ignorados. Mi compromiso verificable: esta semana el lunes en el almuerzo me siento con alguien que normalmente come solo. El jueves informo a mi familia cómo me fue. Eso es mi alfombra hecha vida.' }
+      ]
+    },
+    { tipo: 'abierta-simple', titulo: '🌍 Impacto más allá del aula', tipoTexto: 'Pregunta abierta simple',
+      pregunta: '¿A quién fuera de este salón le servirá tu alfombra de valores? ¿Cómo podría inspirar a otros (familia, vecinos, comunidad)?',
+      respuesta: '', retro: {
+        nivel1: '📘 Nivel 1 — Inicial: Nombra una persona o grupo fuera del aula que podría beneficiarse.',
+        nivel2: '📙 Nivel 2 — En proceso: Describe una acción concreta que esa persona podría hacer inspirada por tu alfombra.',
+        nivel3: '🌟 Nivel 3 — Avanzado: Has pensado en el bien común, el corazón del Corpus. Describe cómo podrías compartir tu compromiso con ellos (cuándo, cómo).'
+      }, palabrasClave: 'familia, comunidad, colegio, barrio, amigos, vecinos, inspirar, ejemplo, compartir, domingo', umbralN2: 25, umbralN3: 50,
+      ejemplosClase: [
+        { nivel: 1, texto: 'Le servirá a mi familia.' },
+        { nivel: 2, texto: 'Mi alfombra puede inspirar a mi familia porque en casa también hay problemas de comunicación. Si mi mamá ve que yo me esfuerzo por la paz en el colegio, quizás ella también intente dialogar más con mi papá en vez de pelear.' },
+        { nivel: 3, texto: 'Mi alfombra de paz activa puede servir a mi familia y también al barrio. El domingo en el almuerzo voy a contar lo que aprendí sobre el Corpus: que Jesús sale a la calle porque la fe no puede quedarse encerrada. Voy a mostrarles mi dibujo y pedirles que cada uno diga un gesto de paz que puede hacer esta semana. Así la alfombra que hice en el colegio se vuelve real en mi casa. Y si funciona, el año que viene quiero proponer a mi parroquia hacer una alfombra de verdad para la procesión del Corpus.' }
+      ]
+    },
+    { tipo: 'checklist', titulo: '✅ Lista de cotejo del proceso (solo profesor)', tipoTexto: 'Checklist (solo profesor)',
+      items: ['Asignaron roles claramente', 'Cada integrante cumplió su función', 'El diálogo fue respetuoso y activo', 'La alfombra incluye círculo central y valor', 'La explicación conecta valor con necesidad real', 'El compromiso semanal es específico y verificable'],
+      completados: [false, false, false, false, false, false], soloProfesor: true }
+  ]},
+  { id: 4, nombre: 'REVISAR', icono: '🔍', iDevices: [
+    { tipo: 'procesador', titulo: '🔍 REVISAR – Metacognición y consolidación', tipoTexto: 'Procesador',
+      contenido: `<h2 style="color:#2d5a27;">🔍 REVISAR – Metacognición y consolidación</h2>
+      <p><strong>Metodología:</strong> Rutinas de pensamiento para consolidar el aprendizaje. <em>(Tiempo: 10 min)</em></p>` },
+    { tipo: 'abierta-simple', titulo: '🔄 Antes pensaba / Ahora pienso', tipoTexto: 'Pregunta abierta simple',
+      pregunta: 'Completa con honestidad:\n• Antes pensaba que el Corpus Christi era...\n• Ahora pienso que es...',
+      respuesta: '', retro: {
+        nivel1: '📘 Nivel 1 — Inicial: Has identificado un cambio. ¿Qué fue lo que más te sorprendió de la sesión?',
+        nivel2: '📙 Nivel 2 — En proceso: Bien. ¿Cómo explicarías este cambio a un amigo? ¿Qué le dirías sobre el pan que sale a la calle y los valores?',
+        nivel3: '🌟 Nivel 3 — Avanzado: Has captado la esencia: el pan que sale de la iglesia para unir al mundo. ¿Cómo transmitirías esto a tu familia?'
+      }, palabrasClave: 'antes, ahora, cambiar, comprender, unir, comunidad, fiesta, eucaristía, alfombra, pan, justicia', umbralN2: 25, umbralN3: 50,
+      ejemplosClase: [
+        { nivel: 1, texto: 'Antes pensaba que era solo una fiesta religiosa. Ahora pienso que es más importante.' },
+        { nivel: 2, texto: 'Antes pensaba que el Corpus Christi era solo una procesión bonita con alfombras de flores. Ahora pienso que es una forma de decirle al mundo que Jesús no se queda encerrado en la iglesia sino que quiere salir a transformar la realidad con justicia, paz y gozo como dice Romanos 14,17.' },
+        { nivel: 3, texto: 'Antes pensaba que el Corpus era una tradición cultural, como el carnaval, algo que se hace por costumbre sin pensar mucho en el fondo. Ahora pienso que es el acto más subversivo que hace la Iglesia: sacar a Jesús a la calle, en medio del tráfico, de los problemas reales, y decir "Él está aquí, con ustedes". La alfombra que hacemos nosotros en clase es lo mismo: sacar la fe de la cabeza y ponerla en acciones de justicia, paz y gozo que otros puedan ver y tocar. Me llevo el compromiso de ser alfombra yo mismo esta semana.' }
+      ]
+    },
+    { tipo: 'abierta-simple', titulo: '🧠 Metacognición: ¿Cómo aprendí hoy?', tipoTexto: 'Pregunta abierta simple',
+      pregunta: 'Responde estas tres preguntas con sinceridad:\n1. ¿Qué aprendí sobre justicia, paz y gozo en el Corpus Christi?\n2. ¿Cómo lo aprendí? (¿qué actividad me ayudó más?)\n3. ¿Para qué me servirá en mi vida concreta esta semana?',
+      respuesta: '', retro: {
+        nivel1: '📘 Nivel 1 — Inicial: Responde cada pregunta con al menos una frase. Sé específico en la pregunta 3: ¿qué harás exactamente?',
+        nivel2: '📙 Nivel 2 — En proceso: Bien. Añade un ejemplo personal de cómo aplicarás lo aprendido: ¿dónde, cuándo, con quién?',
+        nivel3: '🌟 Nivel 3 — Avanzado: Reflexión profunda y compromiso concreto. Tu aprendizaje ya es acción transformadora.'
+      }, palabrasClave: 'aprendí, justicia, paz, gozo, servicio, ayudar, cambiar, comunidad, fe, actividad, semana', umbralN2: 30, umbralN3: 60,
+      ejemplosClase: [
+        { nivel: 1, texto: '1. Aprendí que la justicia de Dios es diferente. 2. Con la tabla. 3. Me servirá para ser mejor.' },
+        { nivel: 2, texto: '1. Aprendí que justicia, paz y gozo no son conceptos abstractos sino actitudes concretas que podemos vivir en el aula. 2. Lo aprendí mejor con el ejercicio de la alfombra porque tuve que pensar en qué valor necesita mi salón de verdad. 3. Me servirá para esta semana cuando haya un conflicto, intentar responder como Jesús: restaurando, no castigando.' },
+        { nivel: 3, texto: '1. Aprendí que el Corpus Christi es la fiesta en la que la Iglesia "sale de sí misma" para dar a la comunidad lo que más tiene: a Jesús, el pan que da vida. Y que eso implica tres compromisos prácticos: buscar justicia restaurativa, construir paz activa y vivir el gozo del servicio como lo describe Rom 14,17. 2. Lo aprendí mejor con la pregunta "¿de qué tiene hambre nuestro corazón?" porque me obligó a mirar mi aula de verdad y no solo dar una respuesta teórica. La actividad cooperativa con roles también ayudó: ver que cada uno puede aportar algo diferente es ya una imagen de justicia. 3. Esta semana, concretamente, voy a aplicar la paz activa: el martes me acerco a un compañero con quien hay distancia y lo saludo de manera genuina. El viernes le cuento a mi mamá lo que aprendí sobre el Corpus. Eso es lo que me llevo.' }
+      ]
+    }
+  ]},
+  { id: 5, nombre: 'CELEBRAR', icono: '🎉', iDevices: [
+    { tipo: 'procesador', titulo: '🎉 CELEBRAR – Rito de cierre y envío', tipoTexto: 'Procesador',
+      contenido: `<h2 style="color:#2d5a27;">🎉 CELEBRAR – Rito de cierre y envío</h2>
+      <p><strong>Metodología:</strong> Oración comunitaria, compromiso semanal escrito y evaluación con rúbrica. <em>(Tiempo: 5 min)</em></p>` },
+    { tipo: 'procesador', titulo: '🙏 Oración de envío y compromiso semanal', tipoTexto: 'Procesador',
+      contenido: `<p><strong>Instrucción:</strong> Pónganse de pie. Un momento de silencio. Escuchen la oración.</p>
+      <blockquote>"Señor, gracias por el pan que nos reúne y nos transforma.<br>
+      Danos tu Espíritu para vivir justicia, paz y gozo en nuestra comunidad.<br>
+      Ayúdanos a servir como Jesús lavó los pies, sin esperar a que el otro empiece.<br>
+      Que nuestra alfombra de valores sea una promesa que cumpliremos esta semana. Amén."</blockquote>
+      <p style="margin-top:14px;"><strong>✍️ Mi compromiso semanal:</strong> (elige uno: justicia, paz o gozo)</p>
+      <textarea rows="3" style="width:100%; border-radius:12px; padding:10px; border:2px solid #c9a96e; font-family:inherit; font-size:0.9rem;" placeholder="Esta semana voy a... (escribe algo concreto: qué, cuándo, con quién)"></textarea>` },
+    { tipo: 'procesador', titulo: '📊 Rúbrica de evaluación final (solo profesor)', tipoTexto: 'Procesador',
+      contenido: `<div class="rubrica-final">
+      <table>
+        <thead><tr><th>Criterio</th><th>AD — Logro destacado (2 pts)</th><th>A — Logro esperado (1 pt)</th><th>B/C — En proceso (0 pts)</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Símbolo del pan</strong></td><td>Círculo blanco + valor integrados coherentemente con justicia/paz/gozo</td><td>Presente pero la explicación es vaga o no conecta con Rom 14,17</td><td>No hay círculo central o falta el valor</td></tr>
+          <tr><td><strong>Valor elegido</strong></td><td>Conecta justicia, paz o gozo con una acción concreta y verificable</td><td>Valor adecuado, pero la acción es demasiado general</td><td>El valor no está claro o no hay acción propuesta</td></tr>
+          <tr><td><strong>Fundamentación bíblica</strong></td><td>Cita o parafrasea correctamente Juan 13 o Rom 14,17 y los aplica</td><td>Menciona el texto bíblico pero no lo aplica a su realidad</td><td>No hay referencia bíblica</td></tr>
+          <tr><td><strong>Creatividad y esfuerzo</strong></td><td>Diseño original, esforzado, con detalles simbólicos propios</td><td>Cumple la consigna pero el diseño es simple</td><td>Incompleto o copiado sin elaboración propia</td></tr>
+          <tr><td><strong>Compromiso semanal</strong></td><td>Compromiso específico, medible, con día/hora/persona identificada</td><td>Compromiso realista pero poco específico</td><td>Vago, no escrito o no verificable</td></tr>
+        </tbody>
+      </table>
+      <p style="margin-top:10px;"><strong>Puntaje máximo: 10 pts.</strong> Escala: 10-9 AD | 8-7 A | 6-5 B | 4-0 C.</p>
+      </div>`, soloProfesor: true }
+  ]}
+];
+
+// ============================================================
+// ESTADO Y FUNCIONES PRINCIPALES
+// ============================================================
+let modoActual = 'profesor';
+let timerSegundos = 90 * 60;
+let timerInterval = null;
+let timerCorriendo = false;
+
+function guardarTodo() {
+  try {
+    localStorage.setItem('corpus_etapas_v2', JSON.stringify(etapas));
+    localStorage.setItem('corpus_meta_v2', JSON.stringify({
+      titulo: document.getElementById('meta-titulo').value,
+      grado: document.getElementById('meta-grado').value,
+      fecha: document.getElementById('meta-fecha').value,
+      profesor: document.getElementById('meta-profesor').value
+    }));
+  } catch(e) { console.warn('localStorage no disponible'); }
+}
+
+function cargarTodo() {
+  try {
+    const savedE = localStorage.getItem('corpus_etapas_v2');
+    if (savedE) etapas = JSON.parse(savedE);
+    const savedM = localStorage.getItem('corpus_meta_v2');
+    if (savedM) {
+      const m = JSON.parse(savedM);
+      document.getElementById('meta-titulo').value = m.titulo || 'Corpus Christi: Justicia, Paz y Gozo';
+      document.getElementById('meta-grado').value = m.grado || '2° Secundaria';
+      document.getElementById('meta-fecha').value = m.fecha || '';
+      document.getElementById('meta-profesor').value = m.profesor || 'Mario César Manrique Hidalgo';
+    }
+  } catch(e) { console.warn('Error al cargar'); }
+  renderEtapas();
+}
+
+function limpiarRespuestas() {
+  if (!confirm('¿Limpiar TODAS las respuestas de los estudiantes para la próxima clase?')) return;
+  etapas.forEach(etapa => {
+    etapa.iDevices.forEach(dev => {
+      if (dev.tipo === 'abierta-simple') { dev.respuesta = ''; dev.metacog = ''; }
+      if (dev.tipo === 'abierta-flexible') { dev.respuestaSimple = ''; dev.tesis = ''; dev.razones = ''; dev.evidencia = ''; dev.metacog = ''; }
+      if (dev.tipo === 'cerrada') dev.respuestaEstudiante = null;
+      if (dev.tipo === 'checklist') dev.completados = dev.items.map(() => false);
+    });
+  });
+  guardarTodo();
+  renderEtapas();
+  alert('Respuestas borradas. Lista para la próxima clase.');
+}
+
+// ============================================================
+// RENDER
+// ============================================================
+function renderEtapas() {
+  const contenedor = document.getElementById('etapas-contenedor');
+  const nav = document.getElementById('etapas-nav');
+  nav.innerHTML = etapas.map((e, idx) => `<button class="etapa-nav-btn" data-idx="${idx}" onclick="scrollEtapa(${idx})">${e.icono} ${e.nombre}</button>`).join('');
+  contenedor.innerHTML = etapas.map((etapa, idx) => `
+    <div class="etapa-contenedor" id="etapa-${idx}">
+      <div class="etapa-header">
+        <h3>${etapa.icono} ${etapa.nombre}</h3>
+        <button class="btn btn-verde btn-pequeno" onclick="agregarIDeviceAEtapa(${idx})">➕ Agregar iDevice</button>
+      </div>
+      <div class="etapa-cards" id="cards-${idx}">
+        ${etapa.iDevices.map((dev, i) => renderCard(dev, idx, i)).join('')}
+      </div>
+    </div>
+  `).join('');
+  // Activar editores
+  for (let ei = 0; ei < etapas.length; ei++) {
+    for (let ci = 0; ci < etapas[ei].iDevices.length; ci++) {
+      const dev = etapas[ei].iDevices[ci];
+      if (dev.tipo === 'procesador') {
+        const el = document.getElementById(`editor_${ei}_${ci}`);
+        if (el) {
+          el.contentEditable = modoActual === 'profesor' ? 'true' : 'false';
+          el.addEventListener('input', function() { dev.contenido = this.innerHTML; guardarTodo(); });
+        }
+      }
+    }
+  }
+  // Actualizar retros
+  for (let ei = 0; ei < etapas.length; ei++)
+    for (let ci = 0; ci < etapas[ei].iDevices.length; ci++) {
+      const dev = etapas[ei].iDevices[ci];
+      if (['abierta-simple','abierta-flexible','cerrada'].includes(dev.tipo)) actualizarRetro(ei, ci);
+    }
+  if (modoActual === 'estudiante') {
+    document.body.classList.add('modo-estudiante');
+  } else {
+    document.body.classList.remove('modo-estudiante');
+  }
+}
+
+function scrollEtapa(idx) {
+  document.getElementById(`etapa-${idx}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  document.querySelectorAll('.etapa-nav-btn').forEach((b, i) => b.classList.toggle('activo', i === idx));
+}
+
+function escapar(s) { if (!s) return ''; return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+
+function renderCard(dev, ei, ci) {
+  let h = `<div class="idevice-card" id="card-${ei}-${ci}">
+    <div class="idevice-card-header">
+      <div class="idevice-card-header-left">
+        <span style="font-weight:bold;">${iconoTipo(dev.tipo)} ${escapar(dev.titulo)}</span>
+        <span class="tipo-badge">${escapar(dev.tipoTexto||dev.tipo)}</span>
+      </div>
+      <div class="idevice-card-header-actions">
+        ${modoActual==='profesor' ? `
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(${ei},${ci},'up')" title="Subir">⬆️</button>
+          <button class="btn btn-verde btn-pequeno" onclick="moverIdevice(${ei},${ci},'down')" title="Bajar">⬇️</button>
+          <button class="btn btn-arena btn-pequeno" onclick="eliminarCard(${ei},${ci})" title="Eliminar">🗑️</button>
+        ` : ''}
+      </div>
+    </div>
+    <div class="idevice-card-body">`;
+
+  if (dev.tipo === 'proposito') {
+    h += `<div class="propósito-card">`;
+    const lineas = (dev.texto || '').split('\n');
+    lineas.forEach(l => {
+      if (!l.trim()) return;
+      const partes = l.split(':');
+      const label = partes[0] || '';
+      const valor = partes.slice(1).join(':') || '';
+      h += `<div class="prop-row"><span class="prop-label">${escapar(label)}</span><span>${escapar(valor)}</span></div>`;
+    });
+    h += `</div>`;
+  }
+  else if (dev.tipo === 'procesador') {
+    h += `<div class="toolbar-editor">
+      <button onclick="fmt('bold','${ei}','${ci}')"><b>N</b></button>
+      <button onclick="fmt('italic','${ei}','${ci}')"><i>C</i></button>
+      <button onclick="fmt('underline','${ei}','${ci}')"><u>S</u></button>
+      <button onclick="fmt('insertUnorderedList','${ei}','${ci}')">• Lista</button>
+      <button onclick="fmt('insertOrderedList','${ei}','${ci}')">1. Lista</button>
+      <button onclick="insertarTabla('${ei}','${ci}')">📊 Tabla</button>
+    </div>
+    <div id="editor_${ei}_${ci}" class="procesador-contenido" contenteditable="${modoActual==='profesor'}">${dev.contenido||''}</div>`;
+  }
+  else if (dev.tipo === 'abierta-simple') {
+    h += `<div class="texto-consigna">${dev.pregunta}</div>`;
+    h += `<textarea class="campo-respuesta" oninput="guardarSimple(${ei},${ci},this.value)" placeholder="Escribe tu respuesta aquí...">${escapar(dev.respuesta||'')}</textarea>`;
+    h += `<div id="retro_${ei}_${ci}" class="retro-box"></div>`;
+    h += `<div id="metacog_${ei}_${ci}" class="metacog-box">
+      <label>🧠 Autoevaluación metacognitiva</label>
+      <textarea placeholder="¿Qué parte fue más difícil? ¿Qué cambiarías la próxima vez?" oninput="guardarMetacog(${ei},${ci},this.value)">${escapar(dev.metacog||'')}</textarea>
+      <div class="metacog-hint">Reflexionar sobre cómo aprendes te ayuda a mejorar más rápido. (Anijovich, 2014)</div>
+    </div>`;
+    if (modoActual === 'profesor') {
+      h += `<div class="profesor-only">
+        <strong>✏️ Retroalimentación por niveles (visible al evaluar):</strong><br>
+        N1: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(${ei},${ci},1,this.value)">${escapar(dev.retro?.nivel1||'')}</textarea>
+        N2: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(${ei},${ci},2,this.value)">${escapar(dev.retro?.nivel2||'')}</textarea>
+        N3: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(${ei},${ci},3,this.value)">${escapar(dev.retro?.nivel3||'')}</textarea>
+        <strong>⚙️ Configuración:</strong><br>
+        Palabras clave (coma): <input type="text" value="${escapar(dev.palabrasClave||'')}" style="width:100%;margin:4px 0;" onchange="guardarPalabras(${ei},${ci},this.value)"><br>
+        <div class="config-row">
+          <label>Mínimo N2: <input type="number" value="${dev.umbralN2||25}" style="width:70px;" onchange="guardarUmbral(${ei},${ci},2,this.value)"></label>
+          <label>Mínimo N3: <input type="number" value="${dev.umbralN3||50}" style="width:70px;" onchange="guardarUmbral(${ei},${ci},3,this.value)"></label>
+        </div>
+        <div class="coop-tip"><strong>💡 Johnson & Johnson:</strong> Tras escribir, pide a los estudiantes que compartan en parejas (2 min): "Lo que más me costó fue… y la próxima vez haría…"</div>
+      </div>`;
+      // EJEMPLOS DE RESPUESTA POR NIVELES
+      if (dev.ejemplosClase && dev.ejemplosClase.length > 0) {
+        h += `<div class="ejemplo-respuesta-demo">
+          <div class="ejemplo-respuesta-demo-header" onclick="toggleEjemplos('ej_${ei}_${ci}')">
+            📚 Ejemplos de respuesta por niveles (referencia para el docente) <span>▼</span>
+          </div>
+          <div class="ejemplo-respuesta-demo-body" id="ej_${ei}_${ci}">
+            ${dev.ejemplosClase.map(ej => `
+              <div class="nivel-ejemplo n${ej.nivel}">
+                <h5>${ej.nivel===1?'🔴 Nivel 1 — Inicial':ej.nivel===2?'🟡 Nivel 2 — En proceso':'🟢 Nivel 3 — Avanzado'}</h5>
+                <p>${escapar(ej.texto)}</p>
+              </div>
+            `).join('')}
+            <p style="font-size:0.76rem;color:#888;margin-top:8px;">Estos ejemplos son orientativos para calibrar la evaluación. No son visibles para los estudiantes en modo Estudiante.</p>
+          </div>
+        </div>`;
+      }
+    }
+  }
+  else if (dev.tipo === 'abierta-flexible') {
+    const modo = dev.modoRespuesta || 'simple';
+    h += `<div class="texto-consigna">${dev.pregunta}</div>`;
+    if (modoActual === 'profesor') {
+      h += `<div class="tabs-container">
+        <button class="tab-btn ${modo==='simple'?'activo':''}" onclick="cambiarModFlex(${ei},${ci},'simple')">📝 Respuesta libre</button>
+        <button class="tab-btn ${modo==='argumentativa'?'activo':''}" onclick="cambiarModFlex(${ei},${ci},'argumentativa')">🧠 Estructura argumentativa</button>
+      </div>`;
+    }
+    if (modo === 'simple') {
+      h += `<textarea class="campo-respuesta" oninput="guardarFlex(${ei},${ci},'respuestaSimple',this.value)" placeholder="Escribe tu respuesta...">${escapar(dev.respuestaSimple||'')}</textarea>`;
+    } else {
+      h += `<label style="font-size:0.85rem;font-weight:bold;">📌 Tesis (tu postura principal):</label>
+        <textarea class="campo-respuesta" oninput="guardarFlex(${ei},${ci},'tesis',this.value)" style="min-height:60px;">${escapar(dev.tesis||'')}</textarea>
+        <label style="font-size:0.85rem;font-weight:bold;">📋 Razones (¿por qué lo dices?):</label>
+        <textarea class="campo-respuesta" oninput="guardarFlex(${ei},${ci},'razones',this.value)">${escapar(dev.razones||'')}</textarea>
+        <label style="font-size:0.85rem;font-weight:bold;">🔍 Evidencia (¿qué lo prueba? cita bíblica, ejemplo real):</label>
+        <textarea class="campo-respuesta" oninput="guardarFlex(${ei},${ci},'evidencia',this.value)">${escapar(dev.evidencia||'')}</textarea>`;
+    }
+    h += `<div id="retro_${ei}_${ci}" class="retro-box"></div>`;
+    h += `<div id="metacog_${ei}_${ci}" class="metacog-box">
+      <label>🧠 Autoevaluación metacognitiva</label>
+      <textarea placeholder="¿Qué parte fue más difícil? ¿Qué cambiarías?" oninput="guardarMetacog(${ei},${ci},this.value)">${escapar(dev.metacog||'')}</textarea>
+      <div class="metacog-hint">Reflexionar sobre cómo aprendes te ayuda a mejorar más rápido.</div>
+    </div>`;
+    if (modoActual === 'profesor') {
+      h += `<div class="profesor-only">
+        N1: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(${ei},${ci},1,this.value)">${escapar(dev.retro?.nivel1||'')}</textarea>
+        N2: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(${ei},${ci},2,this.value)">${escapar(dev.retro?.nivel2||'')}</textarea>
+        N3: <textarea rows="2" style="width:100%;margin:4px 0;" onchange="guardarRetroNivel(${ei},${ci},3,this.value)">${escapar(dev.retro?.nivel3||'')}</textarea>
+        Palabras clave: <input type="text" value="${escapar(dev.palabrasClave||'')}" style="width:100%;margin:4px 0;" onchange="guardarPalabras(${ei},${ci},this.value)"><br>
+        <div class="config-row">
+          <label>N2 mín: <input type="number" value="${dev.umbralN2||30}" style="width:65px;" onchange="guardarUmbral(${ei},${ci},2,this.value)"></label>
+          <label>N3 mín: <input type="number" value="${dev.umbralN3||60}" style="width:65px;" onchange="guardarUmbral(${ei},${ci},3,this.value)"></label>
+        </div>
+        <div class="coop-tip"><strong>💡 Perkins:</strong> La comprensión se demuestra con el desempeño, no con la memorización. Esta pregunta exige aplicar, no recordar.</div>
+      </div>`;
+      if (dev.ejemplosClase && dev.ejemplosClase.length > 0) {
+        h += `<div class="ejemplo-respuesta-demo">
+          <div class="ejemplo-respuesta-demo-header" onclick="toggleEjemplos('ejf_${ei}_${ci}')">
+            📚 Ejemplos de respuesta por niveles <span>▼</span>
+          </div>
+          <div class="ejemplo-respuesta-demo-body" id="ejf_${ei}_${ci}">
+            ${dev.ejemplosClase.map(ej => `
+              <div class="nivel-ejemplo n${ej.nivel}">
+                <h5>${ej.nivel===1?'🔴 N1 — Inicial':ej.nivel===2?'🟡 N2 — En proceso':'🟢 N3 — Avanzado'}</h5>
+                <p>${escapar(ej.texto)}</p>
+              </div>
+            `).join('')}
+          </div>
+        </div>`;
+      }
+    }
+  }
+  else if (dev.tipo === 'cerrada') {
+    h += `<div class="texto-consigna">${escapar(dev.pregunta)}</div>`;
+    dev.opciones.forEach((opt, idx) => {
+      h += `<div style="padding:6px 0;">
+        <label style="cursor:pointer;">
+          <input type="radio" name="cer_${ei}_${ci}" value="${idx}" ${dev.respuestaEstudiante===idx?'checked':''} onchange="guardarCerrada(${ei},${ci},${idx})">
+          ${escapar(opt)}
+        </label>
+      </div>`;
+    });
+    h += `<div id="retro_${ei}_${ci}" class="retro-box"></div>`;
+    if (modoActual === 'profesor') {
+      h += `<div class="profesor-only"><strong>💬 Retroalimentación por opción:</strong><br>`;
+      dev.retroPorOpcion.forEach((ret, idx) => {
+        h += `Op ${String.fromCharCode(65+idx)}: <input type="text" value="${escapar(ret||'')}" style="width:100%;margin:4px 0;" onchange="guardarRetroOp(${ei},${ci},${idx},this.value)"><br>`;
+      });
+      h += `</div>`;
+    }
+  }
+  else if (dev.tipo === 'checklist') {
+    if (!dev.soloProfesor || modoActual === 'profesor') {
+      dev.items.forEach((item, idx) => {
+        h += `<div style="padding:5px 0; display:flex; align-items:center; gap:10px;">
+          <input type="checkbox" ${dev.completados?.[idx]?'checked':''} onchange="guardarCheck(${ei},${ci},${idx},this.checked)" style="width:18px;height:18px;cursor:pointer;">
+          <label style="cursor:pointer;font-size:0.9rem;">${escapar(item)}</label>
+        </div>`;
+      });
+      if (dev.soloProfesor) h += `<div class="profesor-only" style="display:block;"><em style="font-size:0.75rem;color:#888;">Solo visible para el profesor</em></div>`;
+    }
+  }
+  else if (dev.tipo === 'imagen-descripcion') {
+    h += `<div class="upload-area" onclick="document.getElementById('file_${ei}_${ci}').click()">📂 Haz clic para subir imagen o PDF</div>
+      <input type="file" id="file_${ei}_${ci}" class="file-input" accept="image/*,application/pdf" onchange="subirImg(this,${ei},${ci})">
+      <div id="preview_${ei}_${ci}"></div>
+      <textarea rows="3" style="width:100%;margin-top:8px;border:1px solid #c9a96e;border-radius:10px;padding:8px;" placeholder="Escribe una descripción o referencia..." onchange="guardarDesc(${ei},${ci},this.value)">${escapar(dev.descripcion||'')}</textarea>`;
+  }
+  else if (dev.tipo === 'video') {
+    h += `<div class="upload-area" onclick="document.getElementById('vid_${ei}_${ci}').click()">📂 Subir video MP4/WebM</div>
+      <input type="file" id="vid_${ei}_${ci}" class="file-input" accept="video/*" onchange="subirVid(this,${ei},${ci})">
+      <div class="url-input">
+        <input type="text" id="url_${ei}_${ci}" placeholder="O pega un enlace de YouTube..." value="${escapar(dev.url||'')}">
+        <button onclick="cargarURL(${ei},${ci})">▶ Cargar</button>
+      </div>
+      <div id="vid_preview_${ei}_${ci}" class="video-container"></div>`;
+    if (dev.url) {
+      const ytId = dev.url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([^&?]+)/);
+      if (ytId) h += `<script>document.getElementById('vid_preview_${ei}_${ci}').innerHTML='<iframe src="https://www.youtube.com/embed/${ytId[1]}" frameborder="0" allowfullscreen style="width:100%;height:250px;border-radius:12px;"></iframe>';<\/script>`;
+    }
+  }
+  else if (dev.tipo === 'lector-voz') {
+    h += `<button class="btn btn-verde" onclick="leerSesion()">🔊 Leer toda la sesión en voz alta</button>
+      <button class="btn btn-gris" style="margin-left:8px;" onclick="speechSynthesis.cancel()">⏹ Detener</button>`;
+  }
+
+  h += `</div></div>`;
+  return h;
+}
+
+function iconoTipo(t) { return {proposito:'🎯',procesador:'📝','abierta-simple':'✍️','abierta-flexible':'🧠',cerrada:'🔘',checklist:'✅','imagen-descripcion':'🖼️',video:'🎬','lector-voz':'🔊'}[t]||'📌'; }
+function toggleEjemplos(id) { const el = document.getElementById(id); if (el) el.classList.toggle('abierto'); }
+
+// ============================================================
+// FUNCIONES DE GUARDADO
+// ============================================================
+function guardarSimple(ei, ci, v) { etapas[ei].iDevices[ci].respuesta = v; guardarTodo(); actualizarRetro(ei, ci); }
+function guardarMetacog(ei, ci, v) { etapas[ei].iDevices[ci].metacog = v; guardarTodo(); }
+function guardarFlex(ei, ci, campo, v) { etapas[ei].iDevices[ci][campo] = v; guardarTodo(); actualizarRetro(ei, ci); }
+function guardarCerrada(ei, ci, op) { etapas[ei].iDevices[ci].respuestaEstudiante = op; guardarTodo(); actualizarRetro(ei, ci); }
+function guardarCheck(ei, ci, idx, v) { if (!etapas[ei].iDevices[ci].completados) etapas[ei].iDevices[ci].completados = []; etapas[ei].iDevices[ci].completados[idx] = v; guardarTodo(); }
+function guardarRetroNivel(ei, ci, n, v) { if (!etapas[ei].iDevices[ci].retro) etapas[ei].iDevices[ci].retro = {}; etapas[ei].iDevices[ci].retro[`nivel${n}`] = v; guardarTodo(); actualizarRetro(ei, ci); }
+function guardarRetroOp(ei, ci, op, v) { etapas[ei].iDevices[ci].retroPorOpcion[op] = v; guardarTodo(); actualizarRetro(ei, ci); }
+function guardarPalabras(ei, ci, v) { etapas[ei].iDevices[ci].palabrasClave = v; guardarTodo(); actualizarRetro(ei, ci); }
+function guardarUmbral(ei, ci, n, v) { etapas[ei].iDevices[ci][`umbralN${n}`] = parseInt(v)||0; guardarTodo(); actualizarRetro(ei, ci); }
+function guardarDesc(ei, ci, v) { etapas[ei].iDevices[ci].descripcion = v; guardarTodo(); }
+function cambiarModFlex(ei, ci, modo) { etapas[ei].iDevices[ci].modoRespuesta = modo; guardarTodo(); renderEtapas(); }
+
+function subirImg(input, ei, ci) {
+  const file = input.files[0]; if (!file) return;
+  const reader = new FileReader();
+  reader.onload = e => {
+    const preview = document.getElementById(`preview_${ei}_${ci}`);
+    if (preview) preview.innerHTML = file.type.startsWith('image/') ? `<img src="${e.target.result}" style="max-width:100%;border-radius:12px;margin-top:8px;">` : `<embed src="${e.target.result}" type="application/pdf" width="100%" height="300px" style="border-radius:12px;">`;
+    etapas[ei].iDevices[ci].archivoId = e.target.result; guardarTodo();
+  };
+  reader.readAsDataURL(file);
+}
+function subirVid(input, ei, ci) {
+  const file = input.files[0]; if (!file) return;
+  const url = URL.createObjectURL(file);
+  const preview = document.getElementById(`vid_preview_${ei}_${ci}`);
+  if (preview) preview.innerHTML = `<video controls src="${url}" style="width:100%;border-radius:12px;"></video>`;
+}
+function cargarURL(ei, ci) {
+  const input = document.getElementById(`url_${ei}_${ci}`);
+  const url = input.value.trim(); if (!url) return;
+  etapas[ei].iDevices[ci].url = url; guardarTodo();
+  const ytId = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([^&?]+)/);
+  const preview = document.getElementById(`vid_preview_${ei}_${ci}`);
+  if (preview) {
+    if (ytId) preview.innerHTML = `<iframe src="https://www.youtube.com/embed/${ytId[1]}" frameborder="0" allowfullscreen style="width:100%;height:250px;border-radius:12px;"></iframe>`;
+    else preview.innerHTML = `<video controls src="${url}" style="width:100%;border-radius:12px;"></video>`;
+  }
+}
+
+function leerSesion() {
+  let txt = '';
+  etapas.forEach(e => e.iDevices.forEach(d => {
+    if (d.tipo === 'procesador' && d.contenido) txt += d.contenido.replace(/<[^>]*>/g,' ') + '. ';
+    if ((d.tipo === 'abierta-simple' || d.tipo === 'abierta-flexible') && d.pregunta) txt += d.pregunta.replace(/<[^>]*>/g,' ') + '. ';
+  }));
+  const u = new SpeechSynthesisUtterance(txt);
+  u.lang = 'es-PE'; speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+function fmt(cmd, ei, ci) { const el = document.getElementById(`editor_${ei}_${ci}`); if (el) { document.execCommand(cmd, false, null); el.focus(); etapas[ei].iDevices[ci].contenido = el.innerHTML; guardarTodo(); } }
+function insertarTabla(ei, ci) {
+  const f = prompt('Filas:', 2); const c = prompt('Columnas:', 3); if (!f||!c) return;
+  let t = '<table border="1" style="border-collapse:collapse;width:100%;">';
+  for (let i=0;i<parseInt(f);i++) { t+='<tr>'; for (let j=0;j<parseInt(c);j++) t+=`<td contenteditable="true" style="padding:6px;">Celda</td>`; t+='</tr>'; }
+  t += '</table>';
+  const el = document.getElementById(`editor_${ei}_${ci}`);
+  if (el) { document.execCommand('insertHTML', false, t); etapas[ei].iDevices[ci].contenido = el.innerHTML; guardarTodo(); }
+}
+
+// ============================================================
+// EVALUACIÓN POR NIVELES (Hattie + Anijovich)
+// ============================================================
+function evaluarNivel(respuesta, claves, u2, u3) {
+  if (!respuesta || !respuesta.trim()) return { nivel: 1, palabras: 0, claveCount: 0 };
+  const txt = respuesta.toLowerCase();
+  const palabras = txt.split(/\s+/).filter(p => p.length > 0).length;
+  const listaClaves = claves ? claves.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : [];
+  let claveCount = listaClaves.filter(k => txt.includes(k)).length;
+  const conectores = ['porque','ya que','por lo tanto','además','entonces','así que','sin embargo','aunque'];
+  const tieneConector = conectores.some(c => txt.includes(c));
+  const accion = ['lunes','martes','miércoles','jueves','viernes','sábado','domingo','mañana','esta semana','con mi','en el colegio','en casa','el día'];
+  const tieneAccion = accion.some(a => txt.includes(a));
+  let nivel = 1;
+  if (palabras >= (u2||25) && claveCount >= 2) nivel = 2;
+  if (palabras >= (u3||50) && claveCount >= 3 && tieneConector && tieneAccion) nivel = 3;
+  else if (palabras >= (u3||50) && claveCount >= 4) nivel = 3;
+  return { nivel, palabras, claveCount };
+}
+
+function actualizarRetro(ei, ci) {
+  const dev = etapas[ei].iDevices[ci];
+  const retroDiv = document.getElementById(`retro_${ei}_${ci}`);
+  if (!retroDiv) return;
+  if (dev.tipo === 'cerrada') {
+    const op = dev.respuestaEstudiante;
+    if (op !== null && op !== undefined) {
+      retroDiv.innerHTML = `<div style="padding:4px 0; font-size:0.9rem;">${dev.retroPorOpcion?.[op] || ''}</div>`;
+      retroDiv.classList.add('visible');
+    } else retroDiv.classList.remove('visible');
+    return;
+  }
+  let respuesta = '';
+  if (dev.tipo === 'abierta-simple') respuesta = dev.respuesta || '';
+  else if (dev.tipo === 'abierta-flexible') {
+    respuesta = dev.modoRespuesta === 'simple' ? (dev.respuestaSimple||'') : `${dev.tesis||''} ${dev.razones||''} ${dev.evidencia||''}`;
+  } else return;
+  const { nivel, palabras, claveCount } = evaluarNivel(respuesta, dev.palabrasClave, dev.umbralN2, dev.umbralN3);
+  const colores = { 1: 'retro-nivel-1', 2: 'retro-nivel-2', 3: 'retro-nivel-3' };
+  const labels = { 1: '🔴 Nivel 1 — Inicial', 2: '🟡 Nivel 2 — En proceso', 3: '🟢 Nivel 3 — Avanzado' };
+  const msg = dev.retro?.[`nivel${nivel}`] || `Nivel ${nivel} detectado según criterios automáticos.`;
+  retroDiv.innerHTML = `<span class="retro-nivel-badge ${colores[nivel]}">${labels[nivel]}</span><div style="margin:4px 0;font-size:0.88rem;">${msg}</div><div style="font-size:0.74rem;color:#666;">📊 Palabras: ${palabras} · Ideas clave detectadas: ${claveCount}</div>`;
+  retroDiv.classList.add('visible');
+  const metacogDiv = document.getElementById(`metacog_${ei}_${ci}`);
+  if (metacogDiv && palabras > 5) metacogDiv.classList.add('visible');
+}
+
+// ============================================================
+// GESTIÓN DE IDEVICES (mover, eliminar, agregar)
+// ============================================================
+function moverIdevice(ei, ci, dir) {
+  const cards = etapas[ei].iDevices;
+  if (dir === 'up' && ci > 0) [cards[ci-1], cards[ci]] = [cards[ci], cards[ci-1]];
+  else if (dir === 'down' && ci < cards.length-1) [cards[ci+1], cards[ci]] = [cards[ci], cards[ci+1]];
+  else return;
+  guardarTodo(); renderEtapas();
+}
+function eliminarCard(ei, ci) {
+  if (confirm('¿Eliminar este iDevice?')) { etapas[ei].iDevices.splice(ci, 1); guardarTodo(); renderEtapas(); }
+}
+function agregarIDeviceAEtapa(ei) {
+  const tipo = prompt('Tipo de iDevice:\nproposito | procesador | abierta-simple | abierta-flexible | cerrada | checklist | imagen-descripcion | video | lector-voz');
+  if (!tipo) return;
+  const cat = CATALOGO.find(c => c.tipo === tipo.trim().toLowerCase());
+  if (!cat) { alert('Tipo no válido.'); return; }
+  const nuevo = datosPorDefecto(tipo);
+  nuevo.titulo = cat.nombre;
+  etapas[ei].iDevices.push(nuevo);
+  guardarTodo(); renderEtapas();
+}
+window.agregarIDeviceAEtapaActual = function(tipo) {
+  let mejorIdx = etapas.length - 1;
+  const etapaEls = document.querySelectorAll('.etapa-contenedor');
+  etapaEls.forEach((el, i) => { const r = el.getBoundingClientRect(); if (r.top >= 0 && r.top < window.innerHeight / 2) mejorIdx = i; });
+  const cat = CATALOGO.find(c => c.tipo === tipo);
+  if (!cat) return;
+  const nuevo = datosPorDefecto(tipo);
+  nuevo.titulo = cat.nombre;
+  etapas[mejorIdx].iDevices.push(nuevo);
+  guardarTodo(); renderEtapas();
+};
+
+// ============================================================
+// TIMER
+// ============================================================
+function actualizarDisplay() {
+  const abs = Math.abs(timerSegundos);
+  const m = Math.floor(abs/60);
+  const s = abs%60;
+  const el = document.getElementById('timer-display');
+  el.innerText = `${timerSegundos<0?'-':''}${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+  el.classList.toggle('rojo', timerSegundos <= 0);
+}
+function timerIniciar() { if (timerCorriendo) return; timerCorriendo = true; timerInterval = setInterval(() => { timerSegundos--; actualizarDisplay(); if (timerSegundos === 0) alert('⏰ ¡El tiempo ha terminado!'); }, 1000); }
+function timerPausar() { clearInterval(timerInterval); timerCorriendo = false; }
+function timerReiniciar() { timerPausar(); timerSegundos = 90*60; actualizarDisplay(); }
+function timerAgregar() { timerSegundos += 5*60; actualizarDisplay(); }
+
+// ============================================================
+// MODO PROFESOR / ESTUDIANTE
+// ============================================================
+function toggleModo() {
+  modoActual = modoActual === 'profesor' ? 'estudiante' : 'profesor';
+  document.getElementById('modo-badge').innerHTML = modoActual === 'profesor' ? '✏️ Modo Profesor' : '🎓 Modo Estudiante';
+  document.getElementById('modo-badge').style.background = modoActual === 'profesor' ? '#8b5e3c' : '#2d5a27';
+  renderEtapas();
+}
+
+// ============================================================
+// EXPERTOS
+// ============================================================
+function mostrarExpertos() {
+  const p = document.getElementById('panel-expertos');
+  p.style.display = p.style.display === 'none' ? 'block' : 'none';
+  p.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+// ============================================================
+// DESCARGA
+// ============================================================
+function descargarHTML() {
+  const contenido = document.documentElement.outerHTML;
+  const blob = new Blob([contenido], { type: 'text/html' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'corpus_christi_sesion.html';
+  document.body.appendChild(a); a.click();
+  document.body.removeChild(a); URL.revokeObjectURL(url);
+}
+
+// ============================================================
+// SIDEBAR
+// ============================================================
+document.getElementById('idevice-lista').innerHTML = CATALOGO.map(c =>
+  `<div class="idevice-item" onclick="agregarIDeviceAEtapaActual('${c.tipo}')">${c.icono} ${c.nombre}</div>`
+).join('');
+
+// ============================================================
+// INICIALIZACIÓN
+// ============================================================
+document.getElementById('meta-fecha').valueAsDate = new Date();
+cargarTodo();
+actualizarDisplay();
+window.addEventListener('beforeunload', guardarTodo);
+</script>
+
+
+</body></html>
